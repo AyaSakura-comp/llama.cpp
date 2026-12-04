@@ -1603,7 +1603,7 @@ private:
                     metrics_on_prediction(slot);
                 }
                 if (trie_kv && slot.task) {
-                    if (slot.trie_plan.applied && !slot.prompt.tokens.has_mtmd) {
+                    if (slot.trie_plan.applied && !slot.prompt.tokens.has_media()) {
                         trie_kv->on_task_finished(
                             slot.id,
                             slot.trie_plan.owner_file,
@@ -3072,7 +3072,7 @@ private:
     bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, size_t & n_bytes_out, double & ms_out) const {
         n_bytes_out = 0;
         ms_out      = 0.0;
-        if (slot.prompt.tokens.empty()) {
+        if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
             return false;
         }
         const int64_t t_start = ggml_time_us();
@@ -3165,7 +3165,7 @@ private:
     }
 
     int32_t compute_slot_live_reuse(const server_slot & slot, const server_tokens & input_tokens) const {
-        if (slot.is_processing() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd || input_tokens.empty()) {
+        if (slot.is_processing() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_media() || input_tokens.empty() || input_tokens.has_media()) {
             return 0;
         }
         int32_t n_past = (int32_t) slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -3228,7 +3228,7 @@ private:
                                           !task.is_parent() &&
                                           !task.is_stateless() &&
                                           task.params.cache_prompt &&
-                                          !task.tokens.has_mtmd &&
+                                          !task.tokens.has_media() &&
                                           !task.tokens.empty() &&
                                           lora_get_enabled_ids(task_loras).empty();
 

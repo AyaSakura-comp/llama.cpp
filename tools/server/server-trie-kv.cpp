@@ -290,7 +290,7 @@ bool server_trie_kv::read_file_points(
 
     try {
         server_tokens stoks = server_tokens::deserialize(packed, false);
-        if (stoks.has_mtmd || stoks.empty()) {
+        if (stoks.has_media() || stoks.empty()) {
             return false;
         }
         const llama_tokens & raw = stoks.get_tokens();

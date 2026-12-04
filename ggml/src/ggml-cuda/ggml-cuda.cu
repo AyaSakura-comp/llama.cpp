@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/swpipe-decode-gfx1151.cuh"
 #include "ggml-cuda/wmma-gfx1151.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -2313,6 +2314,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     if (!scale_fold && ne11 >= 64 && ggml_cuda_gfx1151_wmma_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (!scale_fold && ne11 <= 8 && ggml_cuda_gfx1151_swpipe_mul_mat(ctx, src0, src1, dst)) {
         return false;
     }
 

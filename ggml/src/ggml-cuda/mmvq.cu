@@ -4,7 +4,127 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+struct ggml_cuda_moe_prof_hdr {
+    uint64_t magic;
+    unsigned long long write_idx;
+    uint64_t max_recs;
+    uint64_t reserved[29];
+};
+static_assert(sizeof(ggml_cuda_moe_prof_hdr) == 256, "moe prof header size");
+
+struct ggml_cuda_moe_prof_rec {
+    uint32_t seq;
+    uint16_t layer_id;
+    uint16_t ncols_dst;
+    int16_t  ids[64];
+};
+static_assert(sizeof(ggml_cuda_moe_prof_rec) == 136, "moe prof rec size");
+
+static __global__ void ggml_cuda_moe_prof_record_k(
+        ggml_cuda_moe_prof_hdr * __restrict__ hdr,
+        const int32_t * __restrict__ ids,
+        const uint16_t layer_id,
+        const uint16_t ncols_dst,
+        const uint32_t nchannels_dst,
+        const uint32_t ids_stride) {
+    __shared__ unsigned long long s_idx;
+    if (threadIdx.x == 0) {
+        s_idx = atomicAdd(&hdr->write_idx, 1ULL);
+    }
+    __syncthreads();
+    const unsigned long long idx = s_idx;
+    if (idx >= hdr->max_recs) {
+        return;
+    }
+    ggml_cuda_moe_prof_rec * rec = reinterpret_cast<ggml_cuda_moe_prof_rec *>(hdr + 1) + idx;
+    if (threadIdx.x == 0) {
+        rec->seq       = static_cast<uint32_t>(idx);
+        rec->layer_id  = layer_id;
+        rec->ncols_dst = ncols_dst;
+    }
+    const uint32_t total = nchannels_dst * ncols_dst;
+    for (uint32_t i = threadIdx.x; i < 64; i += blockDim.x) {
+        if (i < total) {
+            const uint32_t tok  = i / nchannels_dst;
+            const uint32_t slot = i % nchannels_dst;
+            rec->ids[i] = static_cast<int16_t>(ids[slot + tok * ids_stride]);
+        } else {
+            rec->ids[i] = -1;
+        }
+    }
+}
+
+static ggml_cuda_moe_prof_hdr * ggml_cuda_moe_prof_get_dev_hdr(cudaStream_t stream) {
+#if defined(_WIN32)
+    GGML_UNUSED(stream);
+    return nullptr;
+#else
+    static int state = 0; // 0 = uninit, 1 = active, -1 = disabled
+    static ggml_cuda_moe_prof_hdr * dev_hdr = nullptr;
+    if (state == -1) {
+        return nullptr;
+    }
+    if (state == 1) {
+        return dev_hdr;
+    }
+    const char * path = std::getenv("LLAMA_MOE_PROFILE_OUT");
+    if (!path || !path[0]) {
+        state = -1;
+        return nullptr;
+    }
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#endif
+    constexpr size_t kBufBytes = 64ULL * 1024ULL * 1024ULL;
+    const int fd = ::open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0 || ::ftruncate(fd, kBufBytes) != 0) {
+        if (fd >= 0) ::close(fd);
+        state = -1;
+        return nullptr;
+    }
+    void * host_ptr = ::mmap(nullptr, kBufBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (host_ptr == MAP_FAILED) {
+        state = -1;
+        return nullptr;
+    }
+    std::memset(host_ptr, 0, sizeof(ggml_cuda_moe_prof_hdr));
+    auto * h = static_cast<ggml_cuda_moe_prof_hdr *>(host_ptr);
+    h->magic     = 0x344E575150454F4DULL;
+    h->write_idx = 0;
+    h->max_recs  = (kBufBytes - sizeof(ggml_cuda_moe_prof_hdr)) / sizeof(ggml_cuda_moe_prof_rec);
+#if defined(GGML_USE_HIP)
+    if (hipHostRegister(host_ptr, kBufBytes, hipHostRegisterMapped) != hipSuccess ||
+        hipHostGetDevicePointer(reinterpret_cast<void **>(&dev_hdr), host_ptr, 0) != hipSuccess) {
+#else
+    if (cudaHostRegister(host_ptr, kBufBytes, cudaHostRegisterMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev_hdr), host_ptr, 0) != cudaSuccess) {
+#endif
+        ::munmap(host_ptr, kBufBytes);
+        state = -1;
+        return nullptr;
+    }
+    state = 1;
+    return dev_hdr;
+#endif
+}
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -1685,6 +1805,18 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    if (ids_d && nchannels_dst * ncols_dst <= 64 &&
+        std::strncmp(src0->name, "blk.", 4) == 0 &&
+        std::strstr(src0->name, ".ffn_up_exps") != nullptr) {
+        if (ggml_cuda_moe_prof_hdr * prof_hdr = ggml_cuda_moe_prof_get_dev_hdr(stream)) {
+            const uint16_t layer_id = static_cast<uint16_t>(std::atoi(src0->name + 4));
+            const ggml_cuda_kernel_launch_params prof_lp(dim3(1), dim3(32), 0, stream);
+            ggml_cuda_kernel_launch(ggml_cuda_moe_prof_record_k, prof_lp,
+                prof_hdr, ids_d, layer_id, static_cast<uint16_t>(ncols_dst),
+                static_cast<uint32_t>(nchannels_dst), static_cast<uint32_t>(ids_stride));
+        }
+    }
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,

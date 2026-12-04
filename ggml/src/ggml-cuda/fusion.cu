@@ -19,6 +19,7 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+#include "swpipe-decode-gfx1151.cuh"
 #include "wmma-gfx1151.cuh"
 
 #include <cstring>
@@ -2342,7 +2343,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         };
                         ggml_tensor act_flat, gate_flat;
                         if (can_flatten_2d(act_orig, act_flat) && can_flatten_2d(gate_raw, gate_flat) &&
-                                ggml_cuda_gfx1151_wmma_mul_mat(*cuda_ctx, mm_n->src[0], &act_flat, mm_n, 1.0f, &gate_flat)) {
+                                (ggml_cuda_gfx1151_wmma_mul_mat(*cuda_ctx, mm_n->src[0], &act_flat, mm_n, 1.0f, &gate_flat) ||
+                                 ggml_cuda_gfx1151_swpipe_mul_mat(*cuda_ctx, mm_n->src[0], &act_flat, mm_n, 1.0f, &gate_flat))) {
                             return n_cnt - 1;
                         }
                     }
@@ -2577,6 +2579,43 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_tensor * up   = glu->src[1];
             const bool pair_ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
                                  (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+            // RDNA 3.5 SW-Pipelined Decode MoE (T <= 8): full 20-node Gate+Up+SwiGLU+Q8_1+Down+WeightedReduction
+            if (pair_ok && glu->ne[2] <= 8 && ggml_cuda_gfx1151_swpipe_enabled() &&
+                    down->src[1] == glu && down->src[2] == up->src[2] &&
+                    ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) &&
+                    ggml_get_src_scale(up, 0) == nullptr && ggml_get_src_scale(gate, 0) == nullptr &&
+                    ggml_get_src_scale(down, 0) == nullptr &&
+                    ggml_get_op_params_i32(down, 1) == GGML_HINT_NONE) {
+                ggml_cuda_moe_weighted_reduction_match red_match;
+                if (i + 4 < cgraph->n_nodes &&
+                        ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, red_match) &&
+                        red_match.experts == down &&
+                        4 + red_match.node_count <= 31) {
+                    enum ggml_op moe_red_ops[31];
+                    for (int k = 0; k < 4 + red_match.node_count; ++k) {
+                        moe_red_ops[k] = cgraph->nodes[i + k]->op;
+                    }
+                    const int total_nodes  = 4 + red_match.node_count;
+                    const int out_node_red = i + total_nodes - 1;
+                    if (ggml_can_fuse_subgraph(cgraph, i, total_nodes, moe_red_ops, &out_node_red, 1) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, &out_node_red, 1) &&
+                            ggml_cuda_gfx1151_swpipe_moe_glu_down(
+                                *cuda_ctx, up->src[0], gate->src[0], up->src[1], up->src[2], glu, down->src[0], down,
+                                red_match.weights, red_match.expert_scale, red_match.dst)) {
+                        fused_mul_mat_vec = true;
+                        fused_node_count  = total_nodes;
+                        break;
+                    }
+                }
+                if (ggml_can_fuse_subgraph(cgraph, i, 4, moe4_ops, &out_node, 1) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out_node, 1) &&
+                        ggml_cuda_gfx1151_swpipe_moe_glu_down(
+                            *cuda_ctx, up->src[0], gate->src[0], up->src[1], up->src[2], glu, down->src[0], down)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 4;
+                    break;
+                }
+            }
             if (pair_ok && down->src[1] == glu && down->src[2] == up->src[2] &&
                     ggml_cuda_should_fuse_mul_mat_q(up, gate, glu) &&
                     ggml_get_src_scale(up, 0) == nullptr && ggml_get_src_scale(gate, 0) == nullptr &&
@@ -2630,6 +2669,32 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+
+            if (op == GGML_OP_MUL_MAT_ID &&
+                    ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                    ggml_get_src_scale(up, 0) == nullptr &&
+                    ggml_get_src_scale(gate, 0) == nullptr &&
+                    ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE &&
+                    ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
+                    ggml_cuda_gfx1151_swpipe_moe_gate_up_swiglu(*cuda_ctx, src0, gate->src[0], src1, ids, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (op == GGML_OP_MUL_MAT &&
+                    ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                    ggml_get_src_scale(up, 0) == nullptr &&
+                    ggml_get_src_scale(gate, 0) == nullptr &&
+                    ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE &&
+                    ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
+                    ggml_cuda_gfx1151_swpipe_mul_mat_swiglu(*cuda_ctx, src0, gate->src[0], src1, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
@@ -2694,7 +2759,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     // MUL_MAT -> SCALE (e.g. Hyper-Connection down_inject * 0.25f)
-    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_gfx1151_wmma_enabled() &&
+    if (node->op == GGML_OP_MUL_MAT && (ggml_cuda_gfx1151_wmma_enabled() || ggml_cuda_gfx1151_swpipe_enabled()) &&
             ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE })) {
         ggml_tensor * mm_n    = cgraph->nodes[i];
         ggml_tensor * scale_n = cgraph->nodes[i + 1];
@@ -2703,8 +2768,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_get_op_params_f32(scale_n, 1) == 0.0f &&
                 ggml_get_src_scale(mm_n, 0) == nullptr &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out_idx, 1) &&
-                ggml_cuda_gfx1151_wmma_mul_mat(*cuda_ctx, mm_n->src[0], mm_n->src[1], scale_n,
-                    ggml_get_op_params_f32(scale_n, 0))) {
+                (ggml_cuda_gfx1151_wmma_mul_mat(*cuda_ctx, mm_n->src[0], mm_n->src[1], scale_n,
+                    ggml_get_op_params_f32(scale_n, 0)) ||
+                 ggml_cuda_gfx1151_swpipe_mul_mat(*cuda_ctx, mm_n->src[0], mm_n->src[1], scale_n,
+                    ggml_get_op_params_f32(scale_n, 0)))) {
             return 1;
         }
     }
@@ -2868,6 +2935,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    if (!ggml_cuda_gfx1151_swpipe_enabled())
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;
