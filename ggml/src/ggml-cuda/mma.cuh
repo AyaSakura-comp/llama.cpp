@@ -736,7 +736,7 @@ namespace ggml_cuda_mma {
             int i = threadIdx.x / 16;
             tmp[i] = tile_float.x[l];
             i ^= 1;
-            tmp[i] = ggml_cuda_shfl_xor(tile_float.x[l], 16, WARP_SIZE);
+            tmp[i] = ggml_hip_permlanex16_swap16(tile_float.x[l]);
             ret.x[l] = make_half2(tmp[0], tmp[1]);
         }
         return ret;

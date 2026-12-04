@@ -196,6 +196,22 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
+    // Optional embedded FlashHead tables (external sidecar LLAMA_FLASHHEAD_FILE is
+    // also supported in llama_model_base::load_tensors_flashhead).
+    if (const auto * w_c = ml.get_weight("flashhead.centroids")) {
+        const auto * w_m = ml.get_weight("flashhead.c2t");
+        const auto * w_s = ml.get_weight("flashhead.static");
+        if (w_m && w_s) {
+            flashhead_centroids = create_tensor(tn(LLM_TENSOR_FLASHHEAD_CENTROIDS), { n_embd, w_c->tensor->ne[1] }, 0);
+            flashhead_c2t       = create_tensor(tn(LLM_TENSOR_FLASHHEAD_C2T),       { w_m->tensor->ne[0], w_m->tensor->ne[1] }, 0);
+            flashhead_static    = create_tensor(tn(LLM_TENSOR_FLASHHEAD_STATIC),    { w_s->tensor->ne[0] }, 0);
+            LLAMA_LOG_INFO("%s: FlashHead tables found in GGUF - %" PRId64 " clusters of %" PRId64 ", %" PRId64 " static tokens\n",
+                    __func__, w_c->tensor->ne[1], w_m->tensor->ne[0], w_s->tensor->ne[0]);
+        } else {
+            LLAMA_LOG_WARN("%s: flashhead.centroids present but c2t/static missing - using dense head\n", __func__);
+        }
+    }
+
     // flat [ple_head_dim, n_rows] gather target
     if (hparams.ple_n_heads > 0) {
         // the head ranges are what the gather indexes, so they set the minimum row count
@@ -580,7 +596,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * cur = head_mix.cur;
 
     cb(cur, "result_norm", -1);
-    res->t_embd = cur;
+    if (cparams.embeddings && hc > 1) {
+        // hparams.n_embd_out() is n_embd * hc (for MTP h_nextn), whereas head_mix.cur
+        // has width n_embd. Pad with zeros in --embeddings mode so token embedding
+        // extraction matches n_embd_out without affecting generation.
+        res->t_embd = ggml_pad(ctx0, cur, (int) (n_embd * (hc - 1)), 0, 0, 0);
+        ggml_build_forward_expand(gf, res->t_embd);
+    } else {
+        res->t_embd = cur;
+    }
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
@@ -673,7 +697,32 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // FlashHead, MTP draft side ONLY (target head stays exact full dense output.weight).
+    if (model.flashhead_centroids && loras->empty() && cur->ne[1] == 1) {
+        const char * env_p = getenv("LLAMA_FLASHHEAD_PROBES");
+        int n_probes = env_p ? atoi(env_p) : 256;
+        n_probes = std::min<int>(std::max(n_probes, 1), (int) model.flashhead_centroids->ne[1]);
+
+        ggml_tensor * cscore = ggml_mul_mat(ctx0, model.flashhead_centroids, cur);   // [n_clusters, 1]
+        cb(cscore, "flashhead_centroid_logits", -1);
+
+        ggml_tensor * sel  = ggml_top_k(ctx0, cscore, n_probes);                     // I32 [p, 1]
+        ggml_tensor * cand = ggml_get_rows(ctx0, model.flashhead_c2t, sel);          // I32 [b, p, 1]
+        cand = ggml_reshape_1d(ctx0, cand, ggml_nelements(cand));
+
+        ggml_tensor * fh_ids = ggml_concat(ctx0, cand, model.flashhead_static, 0);   // I32 [p*b + n_static]
+        cb(fh_ids, "flashhead_ids", -1);
+
+        ggml_tensor * narrow = ggml_mul_mat_rows(ctx0, model.output, cur, fh_ids);   // F32 [n_ids, 1]
+        cb(narrow, "flashhead_narrow_logits", -1);
+
+        // Scatter retrieved logits back into full vocab on GPU (non-retrieved entries stay at -10000).
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, model.output->ne[1]), -10000.0f);
+        full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, narrow, 1, ggml_nelements(fh_ids)), fh_ids);
+        cur  = ggml_reshape_2d(ctx0, full, model.output->ne[1], 1);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -863,12 +912,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // scatter the fresh pooled keys into their rep rows
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-    cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -879,6 +924,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    ggml_build_forward_expand(gf, weights);
+
+    // gather all n_pool pooled keys right before lightning_indexer so GPU backend can fuse GET_ROWS -> RESHAPE -> LIGHTNING_INDEXER
+    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    cb(pooled, "indexer_k", il);
+
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
@@ -1157,18 +1209,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
-
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
+
+    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+            conv_kernel_size - 1, conv_channels, il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+    ggml_build_forward_expand(gf, conv_output_silu);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
@@ -1507,6 +1560,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
 
     conv_out = ggml_silu(ctx0, conv_out);
+    ggml_build_forward_expand(gf, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

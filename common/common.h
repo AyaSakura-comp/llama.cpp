@@ -732,6 +732,11 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    bool        trie_kv           = false; // Strata-style passive prefix-tree KV + recurrent state cache
+    double      trie_kv_max_gb    = 40.0;  // disk quota in GiB for trie-kv snapshots
+    int32_t     trie_kv_min_gain  = 2048;  // min additional reusable tokens required to restore from disk
+    int32_t     trie_kv_split_min = 2048;  // min token spacing to materialize a new golden/branch node
+    int32_t     trie_kv_root_min  = 2048;  // min first-turn (system prompt) length for golden base node
     std::string media_path; // path to directory for loading media files
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 

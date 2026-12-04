@@ -1,9 +1,36 @@
 #include "cpy.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
+#include <cstdint>
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
+
+// Vectorized float4 non-contiguous -> contiguous F32 copy (eliminates 64-bit div/mod and uses global_load/store_b128)
+__launch_bounds__(256, 2)
+static __global__ void cpy_f32_vec4_to_contig(
+        const char * __restrict__ cx,
+        float4 * __restrict__ dst4,
+        const int64_t ne00_v4,
+        const int64_t ne01,
+        const int64_t ne02,
+        const int64_t nb01,
+        const int64_t nb02,
+        const int64_t nb03,
+        const uint3 ne00_v4_fd,
+        const uint3 ne01_fd,
+        const uint3 ne02_fd,
+        const int64_t ne_v4) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne_v4) {
+        return;
+    }
+    const uint2 d0 = fast_div_modulo((uint32_t) idx, ne00_v4_fd);
+    const uint2 d1 = fast_div_modulo(d0.x, ne01_fd);
+    const uint2 d2 = fast_div_modulo(d1.x, ne02_fd);
+    const int64_t x_off = (int64_t) d0.y * 16 + (int64_t) d1.y * nb01 + (int64_t) d2.y * nb02 + (int64_t) d2.x * nb03;
+    dst4[idx] = *(const float4 *) (cx + x_off);
+}
 
 typedef void (*cpy_kernel_t)(const char * cx, char * cdst);
 
@@ -459,7 +486,8 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
     const bool contiguous_srcs = ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
     const bool can_be_transposed = nb01 == (int64_t)ggml_element_size(src0) &&
-        src0->ne[3] == 1 && nb02 == ne00 * ne01 * (int64_t)ggml_element_size(src0) &&
+        nb00 == ne01 * (int64_t)ggml_element_size(src0) &&
+        src0->ne[3] == 1 && (ne02 == 1 || nb02 == ne00 * ne01 * (int64_t)ggml_element_size(src0)) &&
         ggml_is_contiguous(src1);
 
     size_t mc_width = 0, mc_height = 0, mc_spitch = 0, mc_dpitch = 0;
@@ -516,6 +544,20 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         if (can_be_transposed) {
             ggml_cpy_scalar_cuda<float, float, true>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        } else if (ggml_is_contiguous(src1) && nb00 == sizeof(float) &&
+                   (ne00 % 4 == 0) && (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
+                   (((uintptr_t) src0_ddc % 16) == 0) && (((uintptr_t) src1_ddc % 16) == 0) &&
+                   (ne / 4) <= INT_MAX) {
+            const int64_t ne_v4   = ne / 4;
+            const int64_t ne00_v4 = ne00 / 4;
+            constexpr int threads = 256;
+            const int64_t blocks  = (ne_v4 + threads - 1) / threads;
+            cpy_f32_vec4_to_contig<<<(unsigned int) blocks, threads, 0, main_stream>>>(
+                src0_ddc, (float4 *) src1_ddc, ne00_v4, ne01, ne02, nb01, nb02, nb03,
+                init_fastdiv_values((uint32_t) ne00_v4),
+                init_fastdiv_values((uint32_t) ne01),
+                init_fastdiv_values((uint32_t) ne02),
+                ne_v4);
         } else {
             ggml_cpy_scalar_cuda<float, float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

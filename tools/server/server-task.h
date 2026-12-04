@@ -29,6 +29,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_TRIE_KV_GET,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -78,6 +79,7 @@ struct task_params {
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+    bool trie_keep       = true; // false when Strata-compatible {"hold": {"keep": false}} scratch job is set
     bool return_tokens   = false;
     bool return_progress = false;
 
@@ -642,6 +644,12 @@ struct server_task_result_slots : server_task_result {
     json slots_data = json::array();
 
     virtual json to_json() override;
+};
+
+struct server_task_result_trie_kv : server_task_result {
+    json trie_data = json::object();
+
+    virtual json to_json() override { return trie_data; }
 };
 
 struct server_task_result_slot_save_load : server_task_result {

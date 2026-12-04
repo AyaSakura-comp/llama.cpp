@@ -24,10 +24,12 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2165,8 +2167,110 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_flashhead();
 
     return true;
+}
+
+void llama_model_base::load_tensors_flashhead() {
+    if (flashhead_centroids != nullptr) {
+        return; // already loaded from main GGUF
+    }
+    const char * fh_path = getenv("LLAMA_FLASHHEAD_FILE");
+    if (fh_path == nullptr || fh_path[0] == '\0') {
+        return;
+    }
+    if (output == nullptr || output->buffer == nullptr) {
+        throw std::runtime_error("FlashHead: output tensor has no buffer");
+    }
+
+    ggml_context * meta_ctx_raw = nullptr;
+    struct gguf_init_params gparams = {
+        /*.no_alloc =*/ false,
+        /*.ctx      =*/ &meta_ctx_raw,
+    };
+    gguf_context_ptr gctx { gguf_init_from_file(fh_path, gparams) };
+    ggml_context_ptr meta_ctx { meta_ctx_raw };
+    if (!gctx || !meta_ctx) {
+        throw std::runtime_error(format("FlashHead: failed to open sidecar GGUF '%s'", fh_path));
+    }
+
+    ggml_tensor * src_c = ggml_get_tensor(meta_ctx.get(), "flashhead.centroids");
+    ggml_tensor * src_m = ggml_get_tensor(meta_ctx.get(), "flashhead.c2t");
+    ggml_tensor * src_s = ggml_get_tensor(meta_ctx.get(), "flashhead.static");
+    if (!src_c || !src_m || !src_s) {
+        throw std::runtime_error(format(
+            "FlashHead: '%s' must contain flashhead.centroids, flashhead.c2t, and flashhead.static", fh_path));
+    }
+    if (src_c->ne[0] != output->ne[0] || src_c->ne[2] != 1 || src_c->ne[3] != 1) {
+        throw std::runtime_error(format(
+            "FlashHead: centroids dim %" PRId64 " != output n_embd %" PRId64, src_c->ne[0], output->ne[0]));
+    }
+    if (src_m->type != GGML_TYPE_I32 || src_m->ne[1] != src_c->ne[1] || src_m->ne[2] != 1 || src_m->ne[3] != 1) {
+        throw std::runtime_error(format(
+            "FlashHead: c2t shape/type mismatch (got %s [%" PRId64 ", %" PRId64 "], expected I32 [b, %" PRId64 "])",
+            ggml_type_name(src_m->type), src_m->ne[0], src_m->ne[1], src_c->ne[1]));
+    }
+    if (src_s->type != GGML_TYPE_I32 || src_s->ne[0] <= 0 || src_s->ne[1] != 1 || src_s->ne[2] != 1 || src_s->ne[3] != 1) {
+        throw std::runtime_error("FlashHead: flashhead.static must be 1D I32 with >0 entries");
+    }
+
+    const int64_t n_vocab = output->ne[1];
+    const auto validate_ids = [n_vocab](const ggml_tensor * t, const char * label) {
+        const int32_t * p = (const int32_t *) t->data;
+        const int64_t n = ggml_nelements(t);
+        for (int64_t i = 0; i < n; ++i) {
+            if (p[i] < 0 || p[i] >= n_vocab) {
+                throw std::runtime_error(format(
+                    "FlashHead: %s[%" PRId64 "] = %d out of range [0, %" PRId64 ")", label, i, p[i], n_vocab));
+            }
+        }
+    };
+    validate_ids(src_m, "flashhead.c2t");
+    validate_ids(src_s, "flashhead.static");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+
+    ggml_init_params cparams = {
+        /*.mem_size   =*/ 3 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(cparams) };
+    if (!ctx) {
+        throw std::runtime_error("FlashHead: failed to create ggml context");
+    }
+
+    flashhead_centroids = ggml_new_tensor_2d(ctx.get(), src_c->type, src_c->ne[0], src_c->ne[1]);
+    flashhead_c2t       = ggml_new_tensor_2d(ctx.get(), src_m->type, src_m->ne[0], src_m->ne[1]);
+    flashhead_static    = ggml_new_tensor_1d(ctx.get(), src_s->type, src_s->ne[0]);
+    ggml_set_name(flashhead_centroids, "flashhead.centroids");
+    ggml_set_name(flashhead_c2t,       "flashhead.c2t");
+    ggml_set_name(flashhead_static,    "flashhead.static");
+
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error(format("FlashHead: unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    ggml_backend_tensor_set(flashhead_centroids, src_c->data, 0, ggml_nbytes(flashhead_centroids));
+    ggml_backend_tensor_set(flashhead_c2t,       src_m->data, 0, ggml_nbytes(flashhead_c2t));
+    ggml_backend_tensor_set(flashhead_static,    src_s->data, 0, ggml_nbytes(flashhead_static));
+
+    LLAMA_LOG_INFO("%s: FlashHead sidecar loaded from '%s' on %s - %" PRId64 " clusters of %" PRId64 " (%s), %" PRId64 " static tokens (%.2f MiB)\n",
+        __func__, fh_path, ggml_backend_buffer_name(buffer.get()),
+        flashhead_centroids->ne[1], flashhead_c2t->ne[0], ggml_type_name(flashhead_centroids->type),
+        flashhead_static->ne[0], ggml_backend_buffer_get_size(buffer.get()) / 1024.0 / 1024.0);
+
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

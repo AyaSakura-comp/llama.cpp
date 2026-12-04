@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/wmma-gfx1151.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -2211,10 +2212,78 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+static __global__ void k_batched_dot_k4_f32(
+        const float4 * __restrict__ src0,
+        const float4 * __restrict__ src1,
+        float * __restrict__ dst,
+        const int64_t ne11) {
+    const int64_t batch = blockIdx.x;
+    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= ne11) {
+        return;
+    }
+    const float4 w = src0[batch];
+    const float4 x = src1[batch * ne11 + col];
+    dst[batch * ne11 + col] = fmaf(w.w, x.w, fmaf(w.z, x.z, fmaf(w.y, x.y, w.x * x.x)));
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // Flatten strictly-packed batched src1/dst when src0 is a 2D weight matrix (ne02 == 1 && ne03 == 1).
+    // Avoids reloading src0 ne12*ne13 times (e.g. Qwen4 MTP mtp_eh_proj [4096, 2048] x [4096, 4, 512]).
+    ggml_tensor src1_flat_storage;
+    ggml_tensor dst_flat_storage;
+    auto is_strictly_flat = [](const ggml_tensor * t) -> bool {
+        if (t->nb[0] != ggml_type_size(t->type)) return false;
+        const size_t rsz = ggml_row_size(t->type, t->ne[0]);
+        if (t->ne[1] > 1 && t->nb[1] != rsz) return false;
+        if (t->ne[2] > 1 && t->nb[2] != rsz * (size_t) t->ne[1]) return false;
+        if (t->ne[3] > 1 && t->nb[3] != rsz * (size_t) t->ne[1] * (size_t) t->ne[2]) return false;
+        return true;
+    };
+    if (src0->ne[2] == 1 && src0->ne[3] == 1 && (src1->ne[2] > 1 || src1->ne[3] > 1) &&
+            is_strictly_flat(src1) && is_strictly_flat(dst) &&
+            src1->ne[1] * src1->ne[2] * src1->ne[3] <= INT_MAX) {
+        const size_t s1_rsz = ggml_row_size(src1->type, src1->ne[0]);
+        src1_flat_storage = *src1;
+        src1_flat_storage.ne[1] = src1->ne[1] * src1->ne[2] * src1->ne[3];
+        src1_flat_storage.ne[2] = 1;
+        src1_flat_storage.ne[3] = 1;
+        src1_flat_storage.nb[1] = s1_rsz;
+        src1_flat_storage.nb[2] = s1_rsz * (size_t) src1_flat_storage.ne[1];
+        src1_flat_storage.nb[3] = src1_flat_storage.nb[2];
+
+        const size_t d_rsz = ggml_row_size(dst->type, dst->ne[0]);
+        dst_flat_storage = *dst;
+        dst_flat_storage.ne[1] = dst->ne[1] * dst->ne[2] * dst->ne[3];
+        dst_flat_storage.ne[2] = 1;
+        dst_flat_storage.ne[3] = 1;
+        dst_flat_storage.nb[1] = d_rsz;
+        dst_flat_storage.nb[2] = d_rsz * (size_t) dst_flat_storage.ne[1];
+        dst_flat_storage.nb[3] = dst_flat_storage.nb[2];
+
+        src1 = &src1_flat_storage;
+        dst  = &dst_flat_storage;
+    }
+
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    // Fast path for tiny-K batched F32 dot products (e.g. PLE dilated conv1d: [4, 1, 8192] x [4, 512, 8192])
+    if (ne00 == 4 && ne01 == 1 && ne02 == ne12 && ne03 == 1 && ne13 == 1 && ne12 > 1 &&
+            src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            ((uintptr_t) src0->data % 16) == 0 && ((uintptr_t) src1->data % 16) == 0 &&
+            ggml_get_src_scale(dst, 0) == nullptr) {
+        constexpr int threads = 256;
+        const int64_t grid_y = (ne11 + threads - 1) / threads;
+        if (ne12 <= INT_MAX && grid_y <= 65535) {
+            const dim3 grid((unsigned int) ne12, (unsigned int) grid_y, 1);
+            k_batched_dot_k4_f32<<<grid, threads, 0, ctx.stream()>>>(
+                (const float4 *) src0->data, (const float4 *) src1->data, (float *) dst->data, ne11);
+            return false;
+        }
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
@@ -2242,6 +2311,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    if (!scale_fold && ne11 >= 64 && ggml_cuda_gfx1151_wmma_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
 
     if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
@@ -2784,6 +2857,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
+        case GGML_OP_MUL_MAT_ROWS:
+            ggml_cuda_mul_mat_rows_q(ctx, dst->src[0], dst->src[1], dst->src[2], dst);
+            break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
             break;
@@ -4221,6 +4297,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 default:
                     return false;
             }
+        case GGML_OP_MUL_MAT_ROWS:
+            // stage 2 of a retrieval head: quantised weights, F32 activations, I32 index list
+            return ggml_is_quantized(op->src[0]->type)
+                && op->src[1]->type == GGML_TYPE_F32
+                && op->src[2]->type == GGML_TYPE_I32
+                && op->src[0]->ne[0] % QK8_1 == 0
+                && op->src[1]->ne[1] <= MMVQ_MAX_BATCH_SIZE;
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {

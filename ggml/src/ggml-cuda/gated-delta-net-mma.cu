@@ -88,19 +88,31 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
     } else {
 #pragma unroll
         for (int i = 0; i < tile_t::ne; ++i) {
-            const int  r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
-            const bf16 x = data[m.index(c, r)];
-            const bf16 y = data[m.index(c + 1, r)];
-            t.x[i]       = __float22bfloat162_rn(make_float2(__bfloat162float(x), __bfloat162float(y)));
+            const int r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
+            uint16_t x_u16, y_u16;
+            ggml_cuda_memcpy_1<2>(&x_u16, data + m.index(c, r));
+            ggml_cuda_memcpy_1<2>(&y_u16, data + m.index(c + 1, r));
+            const uint32_t packed = (uint32_t) x_u16 | ((uint32_t) y_u16 << 16);
+            ggml_cuda_memcpy_1<4>(t.x + i, &packed);
         }
     }
 #else
+    if constexpr (!TRANS) {
 #pragma unroll
-    for (int i = 0; i < tile_t::ne; ++i) {
-        const int  r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
-        const bf16 x = data[TRANS ? m.index(c, r) : m.index(r, c)];
-        const bf16 y = data[TRANS ? m.index(c + 1, r) : m.index(r, c + 1)];
-        t.x[i]       = __float22bfloat162_rn(make_float2(__bfloat162float(x), __bfloat162float(y)));
+        for (int i = 0; i < tile_t::ne; ++i) {
+            const int r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
+            ggml_cuda_memcpy_1<4>(t.x + i, data + m.index(r, c));
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < tile_t::ne; ++i) {
+            const int r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
+            uint16_t x_u16, y_u16;
+            ggml_cuda_memcpy_1<2>(&x_u16, data + m.index(c, r));
+            ggml_cuda_memcpy_1<2>(&y_u16, data + m.index(c + 1, r));
+            const uint32_t packed = (uint32_t) x_u16 | ((uint32_t) y_u16 << 16);
+            ggml_cuda_memcpy_1<4>(t.x + i, &packed);
+        }
     }
 #endif // AMD_MFMA_AVAILABLE
 #else
@@ -201,7 +213,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     };
     // Carry the first eight input rows across chunks to hide global-load latency.
     constexpr int  QK_ROWS  = warps * input_rows;
-    constexpr bool PREFETCH = C == 16 && V == 32;
+    constexpr bool PREFETCH = C == 16 && (V == 32 || V == 64);
     float4 next_q;
     float4 next_k;
     if constexpr (PREFETCH) {
@@ -443,7 +455,7 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
+        if (!amd_wmma_available(info.cc) || a.n_tokens < 256) {
             return gdn_path::ar;
         }
         return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
@@ -499,7 +511,13 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
     }
 #ifdef GGML_USE_HIP
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    gdn_single<16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    if (path == gdn_path::slice32_two_blocks) {
+        gdn_single<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice32_one_block) {
+        gdn_single<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 32>), stream>>>(a);
+    } else {
+        gdn_single<16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    }
 #else
     if (path == gdn_path::slice32_two_blocks) {
         gdn_single<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);

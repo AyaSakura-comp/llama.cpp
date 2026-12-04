@@ -12,6 +12,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "server-trie-kv.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -438,6 +439,12 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    // Strata-style KV Trie state for the active task on this slot
+    server_trie_kv_plan trie_plan;
+    size_t              trie_next_cut_idx = 0;
+    double              trie_restore_ms   = 0.0;
+    double              trie_evict_ms     = 0.0;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -484,6 +491,11 @@ struct server_slot {
         audio_commit_rows.clear();
         inp_embd.clear();
         rt.reset();
+
+        trie_plan         = {};
+        trie_next_cut_idx = 0;
+        trie_restore_ms   = 0.0;
+        trie_evict_ms     = 0.0;
     }
 
     void init_sampler() const {
@@ -1147,6 +1159,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    std::unique_ptr<server_trie_kv>      trie_kv;
 
     server_metrics metrics;
 
@@ -1589,6 +1602,22 @@ private:
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
+                if (trie_kv && slot.task) {
+                    if (slot.trie_plan.applied && !slot.prompt.tokens.has_mtmd) {
+                        trie_kv->on_task_finished(
+                            slot.id,
+                            slot.trie_plan.owner_file,
+                            slot.prompt.tokens.get_tokens(),
+                            slot.trie_plan,
+                            slot.stats.n_prompt_cached,
+                            slot.stats.n_prompt_processed,
+                            slot.stats.t_prompt_ms(),
+                            slot.trie_restore_ms,
+                            slot.trie_evict_ms);
+                    } else if (!slot.task->is_stateless()) {
+                        trie_kv->on_slot_reset_external(slot.id);
+                    }
+                }
             };
 
             slot.reset();
@@ -1627,6 +1656,50 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+        }
+
+        // Strata-style KV Trie supersedes legacy destructive RAM prompt_cache unless --cache-ram was explicitly passed
+        if (params_base.trie_kv) {
+            if (params_base.slot_save_path.empty()) {
+                const char * home = std::getenv("HOME");
+                std::string def_dir = home && home[0] ? (std::string(home) + "/.cache/llama-slots/") : "./llama-slots/";
+                std::error_code ec;
+                std::filesystem::create_directories(def_dir, ec);
+                params_base.slot_save_path = def_dir;
+            } else {
+                std::error_code ec;
+                std::filesystem::create_directories(params_base.slot_save_path, ec);
+            }
+            if (!params_base.cache_ram_explicit) {
+                params_base.cache_ram_mib    = 0;
+                params_base.cache_idle_slots = false;
+            }
+            llama_token turn_tok = -1;
+            llama_token tail_tok = -1;
+            if (vocab != nullptr) {
+                llama_tokens t_im = common_tokenize(vocab, "<|im_start|>", false, true);
+                if (t_im.size() == 1) {
+                    turn_tok = t_im[0];
+                }
+                llama_tokens t_sys = common_tokenize(vocab, "system", false, false);
+                if (t_sys.size() == 1) {
+                    tail_tok = t_sys[0];
+                }
+            }
+            const std::string ns = server_trie_kv::compute_namespace(params_base);
+            const uint64_t max_bytes = (uint64_t) (params_base.trie_kv_max_gb * (double) (1ULL << 30));
+            trie_kv = std::make_unique<server_trie_kv>(
+                params_base.slot_save_path,
+                ns,
+                max_bytes,
+                params_base.trie_kv_min_gain,
+                params_base.trie_kv_split_min,
+                params_base.trie_kv_root_min,
+                turn_tok,
+                tail_tok,
+                (int32_t) slots.size());
+        } else {
+            trie_kv.reset();
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -2996,10 +3069,131 @@ private:
         return n_read;
     }
 
+    bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, size_t & n_bytes_out, double & ms_out) const {
+        n_bytes_out = 0;
+        ms_out      = 0.0;
+        if (slot.prompt.tokens.empty()) {
+            return false;
+        }
+        const int64_t t_start = ggml_time_us();
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (...) {
+            return false;
+        }
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+
+        const std::string tmp_path = filepath + ".tmp";
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, tmp_path.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        size_t nwrite_ckpt = 0;
+        if (!save_slot_checkpoints(tmp_path, slot, nwrite_ckpt)) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        size_t nwrite_dft = 0;
+        if (!save_slot_draft(tmp_path, slot, nwrite_dft)) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+
+        std::vector<int32_t> pts;
+        pts.reserve(slot.prompt.checkpoints.size() + 1);
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            if (ckpt->n_tokens > 0 && ckpt->n_tokens <= (int64_t) slot.prompt.tokens.size()) {
+                pts.push_back((int32_t) ckpt->n_tokens);
+            }
+        }
+        pts.push_back((int32_t) slot.prompt.tokens.size());
+        std::sort(pts.begin(), pts.end());
+        pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+        server_trie_kv::write_points_footer(tmp_path, pts);
+
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, filepath, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+
+        n_bytes_out = nwrite + nwrite_ckpt + nwrite_dft + sizeof(uint32_t) * (2 + pts.size());
+        ms_out      = (ggml_time_us() - t_start) / 1000.0;
+        return true;
+    }
+
+    bool restore_slot_file_internal(server_slot & slot, const std::string & filepath, size_t & n_bytes_out, double & ms_out) {
+        n_bytes_out = 0;
+        ms_out      = 0.0;
+        const int64_t t_start = ggml_time_us();
+        size_t nread = 0;
+        try {
+            size_t n_packed = 0;
+            llama_tokens packed;
+            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("No available space in KV cache or invalid slot save file");
+            }
+            packed.resize(n_packed);
+            server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+            if (restored.size() > (size_t) slot.n_ctx || !restored.validate(ctx_tgt)) {
+                throw std::runtime_error("Restored prompt invalid or exceeds slot context");
+            }
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+        } catch (...) {
+            slot.prompt_clear();
+            return false;
+        }
+        const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
+        const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+        n_bytes_out = nread + nread_ckpt + nread_dft;
+        ms_out      = (ggml_time_us() - t_start) / 1000.0;
+        return true;
+    }
+
+    int32_t compute_slot_live_reuse(const server_slot & slot, const server_tokens & input_tokens) const {
+        if (slot.is_processing() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd || input_tokens.empty()) {
+            return 0;
+        }
+        int32_t n_past = (int32_t) slot.prompt.tokens.get_common_prefix(input_tokens);
+        if (n_past <= 0) {
+            return 0;
+        }
+        const bool has_new = (n_past < (int32_t) input_tokens.size());
+        if (!has_new) {
+            n_past -= 1;
+            if (n_past <= 0) {
+                return 0;
+            }
+        }
+        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return 0;
+        }
+        const auto reuse = slot.prompt.get_reuse(n_past, true, n_swa_reuse, pos_min);
+        return reuse.n_past;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding &&
+            task.type != SERVER_TASK_TYPE_METRICS &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET &&
+            task.type != SERVER_TASK_TYPE_TRIE_KV_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -3028,8 +3222,36 @@ private:
                     }
 
                     const int id_task = task.id;
+                    const auto task_loras = get_task_lora(task);
+                    const bool use_trie = trie_kv &&
+                                          task.type == SERVER_TASK_TYPE_COMPLETION &&
+                                          !task.is_parent() &&
+                                          !task.is_stateless() &&
+                                          task.params.cache_prompt &&
+                                          !task.tokens.has_mtmd &&
+                                          !task.tokens.empty() &&
+                                          lora_get_enabled_ids(task_loras).empty();
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    server_trie_kv_plan tplan;
+                    server_slot_plan    plan;
+                    if (use_trie) {
+                        std::vector<server_trie_kv_slot_state> sstates;
+                        sstates.reserve(slots.size());
+                        for (const auto & s : slots) {
+                            sstates.push_back({
+                                s.id,
+                                s.is_processing(),
+                                (int32_t) s.prompt.n_tokens(),
+                                compute_slot_live_reuse(s, task.tokens),
+                                s.t_last_used,
+                            });
+                        }
+                        tplan = trie_kv->plan(task.tokens.get_tokens(), task.params.trie_keep, task.id_slot, sstates);
+                        plan.id_slot      = tplan.id_slot;
+                        plan.update_cache = false;
+                    } else {
+                        plan = slot_sched.select(get_slot_infos(), task, task_loras, prompt_cache.get());
+                    }
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3063,6 +3285,46 @@ private:
                         }
                     }
 
+                    double trie_evict_ms   = 0.0;
+                    double trie_restore_ms = 0.0;
+                    if (use_trie && tplan.applied) {
+                        if (!tplan.evict_save_file.empty()) {
+                            size_t nb = 0;
+                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(tplan.evict_save_file), nb, trie_evict_ms)) {
+                                trie_kv->on_evict_saved(slot->id, tplan.evict_save_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
+                            } else {
+                                SLT_WRN(*slot, "trie-kv: failed to save %s before eviction\n", tplan.evict_save_file.c_str());
+                            }
+                        }
+                        if (!tplan.restore_file.empty()) {
+                            size_t nb = 0;
+                            if (restore_slot_file_internal(*slot, trie_kv->filepath_of(tplan.restore_file), nb, trie_restore_ms)) {
+                                trie_kv->on_restored(slot->id, tplan.restore_file);
+                                SLT_INF(*slot, "trie-kv: restored %zu tokens from %s in %.1f ms (expect reuse %d)\n",
+                                        slot->prompt.tokens.size(), tplan.restore_file.c_str(), trie_restore_ms, tplan.r_disk);
+                            } else {
+                                SLT_WRN(*slot, "trie-kv: restore refused/failed on %s, falling back to cold read\n", tplan.restore_file.c_str());
+                                trie_kv->mark_bad(tplan.restore_file);
+                                tplan.restore_file.clear();
+                            }
+                        } else if (tplan.id_copy_slot >= 0) {
+                            server_slot * src_slot = get_slot_by_id(tplan.id_copy_slot);
+                            if (src_slot != nullptr && !src_slot->is_processing()) {
+                                src_slot->copy_prompt_to(*slot);
+                                SLT_INF(*slot, "trie-kv: forked %d tokens in VRAM from slot %d\n",
+                                        slot->prompt.n_tokens(), src_slot->id);
+                            }
+                        }
+                    } else if (trie_kv) {
+                        const std::string ev_file = trie_kv->pending_evict_file(slot->id);
+                        if (!ev_file.empty()) {
+                            size_t nb = 0;
+                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(ev_file), nb, trie_evict_ms)) {
+                                trie_kv->on_evict_saved(slot->id, ev_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
+                            }
+                        }
+                    }
+
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
@@ -3076,6 +3338,13 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
+                    }
+
+                    if (use_trie && tplan.applied) {
+                        slot->trie_plan         = std::move(tplan);
+                        slot->trie_next_cut_idx = 0;
+                        slot->trie_restore_ms   = trie_restore_ms;
+                        slot->trie_evict_ms     = trie_evict_ms;
                     }
 
                     cache_idle_slots();
@@ -3205,6 +3474,17 @@ private:
 
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_TRIE_KV_GET:
+                {
+                    auto res = std::make_unique<server_task_result_trie_kv>();
+                    res->id = task.id;
+                    if (trie_kv) {
+                        res->trie_data = trie_kv->to_json(vocab);
+                    } else {
+                        res->trie_data = json{ { "enabled", false } };
+                    }
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
                     const int id_slot = task.slot_action.id_slot;
@@ -3315,6 +3595,9 @@ private:
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
+                    if (trie_kv) {
+                        trie_kv->on_slot_reset_external(slot->id);
+                    }
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
@@ -3322,6 +3605,9 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    if (trie_kv) {
+                        trie_kv->on_slot_reset_external(slot->id);
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3355,6 +3641,9 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    if (trie_kv) {
+                        trie_kv->on_slot_reset_external(slot->id);
+                    }
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -4334,6 +4623,24 @@ private:
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
+                    // Materialize any in-flight Strata KV Trie golden/branch node whose exact boundary `at` was just reached
+                    while (trie_kv && slot.trie_plan.applied &&
+                           slot.trie_next_cut_idx < slot.trie_plan.node_cuts.size() &&
+                           slot.prompt.n_tokens() >= slot.trie_plan.node_cuts[slot.trie_next_cut_idx].at) {
+                        const auto & cut = slot.trie_plan.node_cuts[slot.trie_next_cut_idx];
+                        if (slot.prompt.n_tokens() == cut.at) {
+                            size_t nb = 0;
+                            double save_ms = 0.0;
+                            if (save_slot_file_internal(slot, trie_kv->filepath_of(cut.filename), nb, save_ms)) {
+                                trie_kv->on_node_saved(cut, save_ms);
+                            } else {
+                                SLT_WRN(slot, "trie-kv: failed to materialize %s node %s at %d\n",
+                                        cut.kind.c_str(), cut.filename.c_str(), cut.at);
+                            }
+                        }
+                        slot.trie_next_cut_idx++;
+                    }
+
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
                     if (slot.task->n_tokens_shared > 0) {
@@ -4474,6 +4781,13 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        // Stop prompt batch right at the next scheduled Strata KV Trie node cut so state [0..at) can be saved
+                        if (trie_kv && slot.trie_plan.applied &&
+                            slot.trie_next_cut_idx < slot.trie_plan.node_cuts.size() &&
+                            slot.prompt.n_tokens() == slot.trie_plan.node_cuts[slot.trie_next_cut_idx].at) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -5849,6 +6163,28 @@ void server_routes::init_routes() {
             }
         }
 
+        res->ok(res_task->to_json());
+        return res;
+    };
+
+    this->get_trie_kv = [this](const server_http_req & req) {
+        auto res = create_response();
+        {
+            server_task task(SERVER_TASK_TYPE_TRIE_KV_GET);
+            task.id = res->rd.get_new_id();
+            res->rd.post_task(std::move(task), true);
+        }
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * res_task = dynamic_cast<server_task_result_trie_kv *>(result.get());
+        GGML_ASSERT(res_task != nullptr);
         res->ok(res_task->to_json());
         return res;
     };

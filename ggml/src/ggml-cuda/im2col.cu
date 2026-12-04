@@ -1,7 +1,48 @@
 #include "im2col.cuh"
+#include <cstdint>
 
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
+
+// Fast 1D im2col for IC==1, IH==1, OH==1, KH==1 (e.g. PLE dilated conv1d with KW=4, N=8192, OW=512).
+// Launches full 256-thread blocks across OW instead of 4-thread blocks across KW!
+template <typename T>
+__launch_bounds__(256, 2)
+static __global__ void im2col_1d_single_ic_kernel(
+        const float * __restrict__ x, T * __restrict__ dst,
+        const int64_t IW, const int64_t OW, const int64_t KW, const int64_t IH_IW,
+        const int s0, const int p0, const int d0) {
+    const int64_t iow = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t in  = blockIdx.y;
+    if (iow >= OW) {
+        return;
+    }
+
+    const float * x_row = x + in * IH_IW;
+    const int64_t base_w = iow * s0 - p0;
+
+    if constexpr (std::is_same_v<T, float>) {
+        if (KW == 4) {
+            float4 v;
+            const int64_t w0 = base_w + 0 * d0;
+            const int64_t w1 = base_w + 1 * d0;
+            const int64_t w2 = base_w + 2 * d0;
+            const int64_t w3 = base_w + 3 * d0;
+            v.x = (w0 >= 0 && w0 < IW) ? x_row[w0] : 0.0f;
+            v.y = (w1 >= 0 && w1 < IW) ? x_row[w1] : 0.0f;
+            v.z = (w2 >= 0 && w2 < IW) ? x_row[w2] : 0.0f;
+            v.w = (w3 >= 0 && w3 < IW) ? x_row[w3] : 0.0f;
+            ((float4 *) dst)[in * OW + iow] = v;
+            return;
+        }
+    }
+
+    T * dst_row = dst + (in * OW + iow) * KW;
+    for (int64_t ikw = 0; ikw < KW; ++ikw) {
+        const int64_t iiw = base_w + ikw * d0;
+        dst_row[ikw] = (iiw >= 0 && iiw < IW) ? (T) x_row[iiw] : (T) 0.0f;
+    }
+}
 
 template <typename T>
 static  __global__ void im2col_kernel(
@@ -53,6 +94,16 @@ static void im2col_cuda(const float * x, T* dst,
     const int64_t IC_KH_KW = IC * KH * KW;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+
+    if (IC == 1 && IH == 1 && KH == 1 && OH == 1 && N <= MAX_GRIDDIM_Y &&
+            (!std::is_same_v<T, float> || KW != 4 || (((uintptr_t) dst % 16) == 0))) {
+        constexpr int threads = 256;
+        const dim3 grid((OW + threads - 1) / threads, N, 1);
+        im2col_1d_single_ic_kernel<T><<<grid, threads, 0, stream>>>(
+            x, dst, IW, OW, KW, IH_IW, s0, p0, d0);
+        return;
+    }
+
     const int threads_per_block = MIN((int)IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE);
     dim3 block_nums(MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
 

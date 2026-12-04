@@ -248,9 +248,162 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// Fused single-block-per-row 4-pass 8-bit radix Top-K + gather (1 launch instead of 10, zero global histogram traffic).
+// Uses warp-ballot coalescing so uniform bins (e.g. -inf causal masks) emit 1 LDS atomic per wave instead of 32.
+template <int BLOCK_SIZE>
+__launch_bounds__(BLOCK_SIZE, 2)
+static __global__ void top_k_radix_single_block_f32(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        const int ncols,
+        const int k) {
+    constexpr int NBINS = 256;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = BLOCK_SIZE / warp_size;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int * row_dst = dst + (size_t) row * k;
+
+    __shared__ int hist[NBINS];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_rank;
+    __shared__ int s_greater_count;
+    __shared__ int s_warp_ties[nwarps];
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask   = 0u;
+        s_rank   = k;
+        s_greater_count = 0;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (tid < NBINS) {
+            hist[tid] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t pmask  = s_mask;
+
+        const int ncols_pad = (ncols + BLOCK_SIZE - 1) & ~(BLOCK_SIZE - 1);
+        for (int col = tid; col < ncols_pad; col += BLOCK_SIZE) {
+            const bool valid = col < ncols;
+            const uint32_t key = valid ? top_k_float_to_ordered(row_src[col]) : 0u;
+            const bool match = valid && ((pass == 0) || ((key & pmask) == prefix));
+#if defined(GGML_USE_HIP)
+            const uint32_t m_ballot = (uint32_t) __ballot(match);
+            if (m_ballot != 0u) {
+                const int bin = match ? (int) ((key >> shift) & 255u) : -1;
+                const int leader = __ffs(m_ballot) - 1;
+                const int b0 = __shfl(bin, leader);
+                const uint32_t same_ballot = (uint32_t) __ballot(match && bin == b0);
+                if (same_ballot == m_ballot) {
+                    if (lane == leader) {
+                        atomicAdd(&hist[b0], __popc(m_ballot));
+                    }
+                } else if (match) {
+                    atomicAdd(&hist[bin], 1);
+                }
+            }
+#else
+            if (match) {
+                atomicAdd(&hist[(key >> shift) & 255u], 1);
+            }
+#endif
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rank;
+            int bin = NBINS - 1;
+            while (bin > 0 && hist[bin] < rem) {
+                rem -= hist[bin--];
+            }
+            s_rank    = rem;
+            s_prefix |= (uint32_t) bin << shift;
+            s_mask   |= 0xFFu << shift;
+        }
+        __syncthreads();
+    }
+
+    // Gather: greater elements via LDS atomic counter, ties in ascending column order per warp
+    const uint32_t threshold = s_prefix;
+    const int rank = s_rank;
+
+    const int cols_per_warp = (ncols + nwarps - 1) / nwarps;
+    const int warp_begin = warp * cols_per_warp;
+    const int warp_end   = min(warp_begin + cols_per_warp, ncols);
+
+    int nties = 0;
+    for (int col = warp_begin + lane; col < warp_end; col += warp_size) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if (key > threshold) {
+            const int pos = atomicAdd(&s_greater_count, 1);
+            if (pos < k) {
+                row_dst[pos] = col;
+            }
+        } else if (key == threshold) {
+            nties++;
+        }
+    }
+
+    nties = warp_reduce_sum<warp_size>(nties);
+    if (lane == 0) {
+        s_warp_ties[warp] = nties;
+    }
+    __syncthreads();
+
+    int pos = 0;
+#pragma unroll
+    for (int w = 0; w < nwarps; ++w) {
+        if (w < warp) {
+            pos += s_warp_ties[w];
+        }
+    }
+
+    if (pos >= rank || nties == 0) {
+        return;
+    }
+
+    const int pos_end = min(pos + nties, rank);
+    for (int tile = warp_begin; tile < warp_end && pos < pos_end; tile += warp_size) {
+        const int col = tile + lane;
+        const bool is_tie = (col < warp_end) && (top_k_float_to_ordered(row_src[col]) == threshold);
+        const ggml_cuda_thread_mask_t ties = ggml_cuda_ballot(is_tie);
+        const int tie_pos = pos + ggml_cuda_popc(ties & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+        if (is_tie && tie_pos < pos_end) {
+            row_dst[k - rank + tie_pos] = col;
+        }
+        pos += ggml_cuda_popc(ties);
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    // Single-block-per-row fused radix Top-K:
+    // - Prefill (nrows >= 32): saturates all 40 CUs with 1 launch & zero global histogram traffic!
+    // - Decode (nrows <= 8, ncols <= 65536): replaces 10 tiny launches/layer with 1 launch!
+    if (nrows >= 32 || (nrows <= 8 && ncols <= 8192)) {
+        if (nrows <= 8) {
+            top_k_radix_single_block_f32<512><<<(unsigned int) nrows, 512, 0, stream>>>(src, dst, ncols, k);
+        } else {
+            top_k_radix_single_block_f32<256><<<(unsigned int) nrows, 256, 0, stream>>>(src, dst, ncols, k);
+        }
+        return;
+    }
+#endif
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;

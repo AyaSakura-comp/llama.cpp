@@ -129,6 +129,44 @@ static __global__ void k_get_rows_float_vec(
     }
 }
 
+// Vectorized F16 -> F32 row gather: uint4 load (8 halfs = 16B) -> 2x float4 store (32B).
+// Packs multiple rows per block when ne00/8 < 256 (e.g. ne00=128 -> 16 threads/row, 16 rows/block).
+static __global__ void k_get_rows_f16_to_f32_vec8(
+        const half * __restrict__ src0, const int32_t * __restrict__ src1, float * __restrict__ dst,
+        const int64_t ne00v8, const int64_t ne10,
+        const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12,
+        const int rows_per_block, const int threads_per_row) {
+    const int row_in_blk = threadIdx.x / threads_per_row;
+    const int col_lane   = threadIdx.x % threads_per_row;
+    const int64_t i10    = (int64_t) blockIdx.x * rows_per_block + row_in_blk;
+    if (i10 >= ne10) {
+        return;
+    }
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int i11 = dm.x;
+        const int i12 = dm.y;
+        const int i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
+
+        const uint4 * __restrict__ src_row = (const uint4 *) ((const char *) src0 + i01 * nb01 + i11 * nb02 + i12 * nb03);
+        float4      * __restrict__ dst_row = (float4 *) (dst + i10 * s1 + i11 * s2 + i12 * s3);
+
+        for (int64_t iv = (int64_t) blockIdx.y * threads_per_row + col_lane; iv < ne00v8; iv += (int64_t) gridDim.y * threads_per_row) {
+            const uint4 raw = src_row[iv];
+            const half2 * h2 = (const half2 *) &raw;
+            const float2 f0 = __half22float2(h2[0]);
+            const float2 f1 = __half22float2(h2[1]);
+            const float2 f2 = __half22float2(h2[2]);
+            const float2 f3 = __half22float2(h2[3]);
+            dst_row[2 * iv + 0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+            dst_row[2 * iv + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+    }
+}
+
 template<typename grad_t, typename dst_t>
 static __global__ void k_get_rows_back_float(
         const grad_t * __restrict__ grad, const int32_t * __restrict__ rows, dst_t * __restrict__ dst,
@@ -275,6 +313,32 @@ static void get_rows_cuda_float(
                 s1, s2, s3,
                 nb01, nb02, nb03,
                 s10, s11, s12);
+            return;
+        }
+    }
+
+    if constexpr (std::is_same<src0_t, half>::value && std::is_same<dst_t, float>::value) {
+        const bool can_vec8 = (ne00 % 8 == 0) &&
+            (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
+            (nb1  % 16 == 0) && (nb2  % 16 == 0) && (nb3  % 16 == 0) &&
+            (((uintptr_t) src0_d) % 16 == 0) && (((uintptr_t) dst_d) % 16 == 0);
+        if (can_vec8) {
+            const int64_t ne00v8 = ne00 / 8;
+            int threads_per_row = 256;
+            if (ne00v8 <= 16)       threads_per_row = 16;
+            else if (ne00v8 <= 32)  threads_per_row = 32;
+            else if (ne00v8 <= 64)  threads_per_row = 64;
+            else if (ne00v8 <= 128) threads_per_row = 128;
+            const int rows_per_block = 256 / threads_per_row;
+            const int64_t bx = (ne10 + rows_per_block - 1) / rows_per_block;
+            const int64_t by = (ne00v8 + threads_per_row - 1) / threads_per_row;
+            const dim3 bnums(bx, MIN(by, UINT16_MAX), MIN(ne11 * ne12, UINT16_MAX));
+            const dim3 bdims(256, 1, 1);
+            k_get_rows_f16_to_f32_vec8<<<bnums, bdims, 0, stream>>>(
+                src0_d, src1_d, dst_d,
+                ne00v8, ne10, ne11, ne12_fdv,
+                s1, s2, s3, nb01, nb02, nb03, s10, s11, s12,
+                rows_per_block, threads_per_row);
             return;
         }
     }

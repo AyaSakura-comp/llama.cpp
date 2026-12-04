@@ -856,6 +856,13 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    // FlashHead two-stage retrieval tables for the MTP draft head (optional,
+    // loaded from main GGUF or external sidecar via LLAMA_FLASHHEAD_FILE).
+    // Target LM head always stays dense exact.
+    struct ggml_tensor * flashhead_centroids = nullptr; // [n_embd, n_clusters], Q4_0
+    struct ggml_tensor * flashhead_c2t       = nullptr; // [cluster_size, n_clusters], I32
+    struct ggml_tensor * flashhead_static    = nullptr; // [n_static], I32
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
@@ -1138,6 +1145,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: load optional external FlashHead sidecar GGUF (LLAMA_FLASHHEAD_FILE)
+    void load_tensors_flashhead();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

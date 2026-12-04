@@ -3694,6 +3694,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
     add_opt(common_arg(
+        {"--trie-kv"},
+        {"--no-trie-kv"},
+        string_format("enable Strata-style prefix-tree KV/recurrent state cache in slot-save-path (default: %s)", params.trie_kv ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.trie_kv = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TRIE_KV"));
+    add_opt(common_arg(
+        {"--trie-kv-max-gb"}, "F",
+        string_format("disk quota in GiB for --trie-kv snapshots (default: %.1f)", params.trie_kv_max_gb),
+        [](common_params & params, const std::string & value) {
+            params.trie_kv_max_gb = std::stod(value);
+            if (params.trie_kv_max_gb < 0.0) {
+                throw std::invalid_argument("trie-kv-max-gb must be non-negative");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TRIE_KV_MAX_GB"));
+    add_opt(common_arg(
+        {"--trie-kv-min-gain"}, "N",
+        string_format("minimum extra reusable tokens to restore a --trie-kv snapshot from disk (default: %d)", params.trie_kv_min_gain),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("trie-kv-min-gain must be >= 1");
+            }
+            params.trie_kv_min_gain = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TRIE_KV_MIN_GAIN"));
+    add_opt(common_arg(
+        {"--trie-kv-split-min"}, "N",
+        string_format("minimum token step past deepest saved state to cut a new --trie-kv node (default: %d)", params.trie_kv_split_min),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("trie-kv-split-min must be >= 1");
+            }
+            params.trie_kv_split_min = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TRIE_KV_SPLIT_MIN"));
+    add_opt(common_arg(
+        {"--trie-kv-root-min"}, "N",
+        string_format("minimum system turn length in tokens to save a --trie-kv golden root node (default: %d)", params.trie_kv_root_min),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("trie-kv-root-min must be >= 1");
+            }
+            params.trie_kv_root_min = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TRIE_KV_ROOT_MIN"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {

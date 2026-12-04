@@ -355,6 +355,16 @@ static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
     return value.t;
 }
 
+// DPP update preserving own lane value when source lane is inactive (bound_ctrl=false) — safe for max/min reductions.
+template <int dpp_ctrl, typename T>
+static __device__ __forceinline__ T ggml_hip_dpp_update_keep(T x) {
+    static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_update_dpp(value.i, value.i, dpp_ctrl, 0xf, 0xf, false);
+    return value.t;
+}
+
 template <int swizzle_mask, typename T>
 static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
@@ -363,3 +373,45 @@ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
     return value.t;
 }
+
+#if defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)
+// Zero-LDS lane ^ 16 exchange on wave32 (v_permlanex16_b32): returns 0 for inactive source lanes (matches ds_swizzle; safe for sum).
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16_swap16(T x) {
+    static_assert(sizeof(T) == 4, "permlanex16 requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_permlanex16(0, value.i, 0x76543210, 0xfedcba98, false, true);
+    return value.t;
+}
+
+// Zero-LDS lane ^ 16 exchange preserving own value for inactive source lanes (safe for max/min).
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16_swap16_keep(T x) {
+    static_assert(sizeof(T) == 4, "permlanex16 requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_permlanex16(value.i, value.i, 0x76543210, 0xfedcba98, false, false);
+    return value.t;
+}
+
+// Broadcast lane 15 of the opposite 16-lane half to all lanes in this half (lanes 16..31 get lane 15; returns 0 if inactive).
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16_bcast15(T x) {
+    static_assert(sizeof(T) == 4, "permlanex16 requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_permlanex16(0, value.i, 0xffffffff, 0xffffffff, false, true);
+    return value.t;
+}
+
+// DPP row_shr by shift (1, 2, 4, 8) within each 16-lane row, filling shifted-in lanes with 0.
+template <int shift, typename T>
+static __device__ __forceinline__ T ggml_hip_dpp_row_shr_zero(T x) {
+    static_assert(sizeof(T) == 4, "DPP row_shr requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_update_dpp(0, value.i, 0x110 + shift, 0xf, 0xf, true);
+    return value.t;
+}
+#endif // defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)

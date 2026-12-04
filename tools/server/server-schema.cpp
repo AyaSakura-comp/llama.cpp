@@ -33,6 +33,17 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("cache_prompt", params.cache_prompt))
         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
 
+    add((new field_json("hold"))
+        ->set_desc("Optional Strata-compatible hold/keep hint: {\"key\": \"...\", \"seconds\": 15, \"keep\": false}")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            if (data.contains("hold") && data.at("hold").is_object()) {
+                const auto & h = data.at("hold");
+                if (h.contains("keep") && h.at("keep").is_boolean()) {
+                    ctx.params.trie_keep = h.at("keep").get<bool>();
+                }
+            }
+        }));
+
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
