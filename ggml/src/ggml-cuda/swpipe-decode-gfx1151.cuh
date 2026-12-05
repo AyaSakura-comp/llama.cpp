@@ -10,7 +10,8 @@ bool ggml_cuda_gfx1151_swpipe_enabled();
 // 2-stage register software pipelining (__builtin_amdgcn_sched_barrier), and
 // non-temporal streaming loads (slc dlc) on large matrices (>= 4 MiB) to preserve
 // 32 MiB MALL & 2 MiB GL2 cache residency.
-// Supports GGML_TYPE_Q8_0 and GGML_TYPE_Q5_K, optional epilogue scale, and optional
+// Supports GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4,
+// GGML_TYPE_Q4_0, and GGML_TYPE_IQ4_NL, optional epilogue scale, and optional
 // pre-matmul sigmoid(gate) multiplication.
 bool ggml_cuda_gfx1151_swpipe_mul_mat(
         ggml_backend_cuda_context & ctx,

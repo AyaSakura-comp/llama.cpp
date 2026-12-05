@@ -252,6 +252,19 @@ static __device__ __forceinline__ uint16_t ld_u16(const void * p) {
     return v;
 }
 
+static __device__ __forceinline__ uint32_t ld_u32_unaligned(const void * p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+
+static __device__ __forceinline__ float e8m0_to_f32_half_swpipe(uint8_t x) {
+    const uint32_t bits = (x < 2) ? (0x00200000u << x) : (static_cast<uint32_t>(x - 1) << 23);
+    float r;
+    __builtin_memcpy(&r, &bits, 4);
+    return r;
+}
+
 // ============================================================================
 // 100% Straight-Line Zero-Branch Native RDNA 3.5 Loaders & Unpackers
 // - ZERO branches (`s_cbranch = 0`) inside any `load_*` block -> LLVM emits
@@ -296,6 +309,124 @@ static __device__ __forceinline__ float dot_q8_0_reg(const RawLaneQ8_0 & w, cons
     int sumi = __builtin_amdgcn_sudot4(true, w.v0, true, y.u0, 0,    false);
     sumi     = __builtin_amdgcn_sudot4(true, w.v1, true, y.u1, sumi, false);
     return __half2float(w.d) * __half2float(y.d8) * static_cast<float>(sumi);
+}
+
+// --- Native G=32 4-bit Dense Loaders & Unpackers (MXFP4 / Q4_0 / IQ4_NL) ---
+// VDR=1 (256 weights = 8 blocks/Wave32 step, handles K=256 and K%256==0)
+// VDR=2 (512 weights = 16 blocks = 272-288 bytes/Wave32 step, 2x DRAM burst & 50% fewer scales for K%512==0)
+template <int VDR>
+struct RawLaneQ4 {
+    uint32_t v[VDR];
+    uint16_t d_raw; // fp16 bits for Q4_0/IQ4_NL, or low-byte e8m0 exponent for MXFP4
+};
+
+template <int VDR>
+struct RawYQ4 {
+    int      u_lo[VDR];
+    int      u_hi[VDR];
+    uint32_t ds_raw; // half2 (d8, s8)
+};
+
+template <int VDR>
+struct UnpackedQ4 {
+    int   w_lo[VDR];
+    int   w_hi[VDR];
+    float d;
+};
+
+template <ggml_type QTYPE, int VDR>
+static __device__ __forceinline__ RawLaneQ4<VDR> load_q4_lane(const uint8_t * row_ptr, int k_step, int lane) {
+    constexpr int blks_per_step = (VDR == 2) ? 16 : 8;
+    const int blk = (VDR == 2) ? (lane >> 1) : (lane >> 2);
+    const int iqs = (VDR == 2) ? (2 * (lane & 1)) : (lane & 3);
+    RawLaneQ4<VDR> r;
+    if constexpr (QTYPE == GGML_TYPE_MXFP4) {
+        const block_mxfp4 * bq = reinterpret_cast<const block_mxfp4 *>(row_ptr) + k_step * blks_per_step + blk;
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            r.v[i] = ld_u32_unaligned(bq->qs + 4 * (iqs + i));
+        }
+        r.d_raw = static_cast<uint16_t>(bq->e);
+    } else if constexpr (QTYPE == GGML_TYPE_Q4_0) {
+        const block_q4_0 * bq = reinterpret_cast<const block_q4_0 *>(row_ptr) + k_step * blks_per_step + blk;
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            r.v[i] = static_cast<uint32_t>(get_int_b2(bq->qs, iqs + i));
+        }
+        r.d_raw = ld_u16(&bq->d);
+    } else {
+        static_assert(QTYPE == GGML_TYPE_IQ4_NL, "unsupported Q4 type");
+        const block_iq4_nl * bq = reinterpret_cast<const block_iq4_nl *>(row_ptr) + k_step * blks_per_step + blk;
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            r.v[i] = static_cast<uint32_t>(get_int_b2(bq->qs, iqs + i));
+        }
+        r.d_raw = ld_u16(&bq->d);
+    }
+    return r;
+}
+
+template <int VDR>
+static __device__ __forceinline__ RawYQ4<VDR> load_y_q4_lane(const block_q8_1 * y_step, int lane) {
+    const int blk = (VDR == 2) ? (lane >> 1) : (lane >> 2);
+    const int iqs = (VDR == 2) ? (2 * (lane & 1)) : (lane & 3);
+    const block_q8_1 * yb = y_step + blk;
+    RawYQ4<VDR> y;
+#pragma unroll
+    for (int i = 0; i < VDR; ++i) {
+        y.u_lo[i] = get_int_b4(yb->qs, iqs + i + 0);
+        y.u_hi[i] = get_int_b4(yb->qs, iqs + i + 4);
+    }
+    y.ds_raw = ld_u32(&yb->ds);
+    return y;
+}
+
+template <ggml_type QTYPE, int VDR>
+static __device__ __forceinline__ UnpackedQ4<VDR> unpack_q4_lane(const RawLaneQ4<VDR> & r) {
+    UnpackedQ4<VDR> u;
+    if constexpr (QTYPE == GGML_TYPE_MXFP4) {
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            const int2 p = get_int_from_table_16(static_cast<int>(r.v[i]), kvalues_mxfp4);
+            u.w_lo[i] = p.x;
+            u.w_hi[i] = p.y;
+        }
+        u.d = e8m0_to_f32_half_swpipe(static_cast<uint8_t>(r.d_raw));
+    } else if constexpr (QTYPE == GGML_TYPE_Q4_0) {
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            u.w_lo[i] = static_cast<int>((r.v[i] >> 0) & 0x0F0F0F0Fu);
+            u.w_hi[i] = static_cast<int>((r.v[i] >> 4) & 0x0F0F0F0Fu);
+        }
+        u.d = fp16_bits_to_f32(r.d_raw);
+    } else {
+        static_assert(QTYPE == GGML_TYPE_IQ4_NL, "unsupported Q4 type");
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            const int2 p = get_int_from_table_16(static_cast<int>(r.v[i]), kvalues_iq4nl);
+            u.w_lo[i] = p.x;
+            u.w_hi[i] = p.y;
+        }
+        u.d = fp16_bits_to_f32(r.d_raw);
+    }
+    return u;
+}
+
+template <ggml_type QTYPE, int VDR>
+static __device__ __forceinline__ float dot_q4_reg(const UnpackedQ4<VDR> & w, const RawYQ4<VDR> & y) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < VDR; ++i) {
+        sumi = __builtin_amdgcn_sudot4(true, w.w_lo[i], true, y.u_lo[i], sumi, false);
+        sumi = __builtin_amdgcn_sudot4(true, w.w_hi[i], true, y.u_hi[i], sumi, false);
+    }
+    const float2 dsf = half2_bits_to_float2(y.ds_raw);
+    if constexpr (QTYPE == GGML_TYPE_Q4_0) {
+        constexpr float offset_scale = (VDR == 2) ? 4.0f : 2.0f;
+        return w.d * (dsf.x * static_cast<float>(sumi) - offset_scale * dsf.y);
+    } else {
+        return w.d * dsf.x * static_cast<float>(sumi);
+    }
 }
 
 // --- Compact 5-VGPR Q8_1 Activation Tile for K-quants (Q4_K / Q5_K) ---
@@ -1705,6 +1836,349 @@ static __global__ void dense_q5_K_splitk_swpipe_k(
 #endif
 }
 
+template <ggml_type QTYPE, int VDR, bool HAS_GATE, int MAX_T, bool EXACT_T>
+__launch_bounds__(128)
+static __global__ void dense_q4_4w_swpipe_k(
+        const uint8_t * __restrict__ w_up,
+        const uint8_t * __restrict__ w_gate,
+        const block_q8_1 * __restrict__ y_q8_1,
+        float * __restrict__ dst,
+        const int32_t K,
+        const int32_t N,
+        const int32_t T,
+        const size_t row_bytes,
+        const size_t stride_col_dst,
+        const float out_scale) {
+#if GFX1151_SWPIPE_DEV
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= N) {
+        return;
+    }
+    constexpr int blks_per_step = (VDR == 2) ? 16 : 8;
+    const int lane     = threadIdx.x;
+    const int nblk_y   = K / 32;
+    const int n_chunks = K / (VDR * 256);
+
+    const uint8_t * up_row = w_up + (size_t) row * row_bytes;
+    const uint8_t * g_row  = HAS_GATE ? (w_gate + (size_t) row * row_bytes) : nullptr;
+
+    struct StepPack {
+        RawLaneQ4<VDR> u, g;
+        RawYQ4<VDR>    y[MAX_T];
+    };
+
+    auto load_it = [&](int it) __attribute__((always_inline)) {
+        StepPack s;
+        s.u = load_q4_lane<QTYPE, VDR>(up_row, it, lane);
+        if constexpr (HAS_GATE) {
+            s.g = load_q4_lane<QTYPE, VDR>(g_row, it, lane);
+        }
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            const int safe_t = EXACT_T ? t : min(t, T - 1);
+            s.y[t] = load_y_q4_lane<VDR>(y_q8_1 + safe_t * nblk_y + it * blks_per_step, lane);
+        }
+        return s;
+    };
+
+    float acc_u[MAX_T] = {0.0f};
+    float acc_g[MAX_T] = {0.0f};
+
+    auto compute_it = [&](const StepPack & s) __attribute__((always_inline)) {
+        const UnpackedQ4<VDR> uw = unpack_q4_lane<QTYPE, VDR>(s.u);
+        UnpackedQ4<VDR> gw;
+        if constexpr (HAS_GATE) {
+            gw = unpack_q4_lane<QTYPE, VDR>(s.g);
+        }
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (EXACT_T || t < T) {
+                acc_u[t] += dot_q4_reg<QTYPE, VDR>(uw, s.y[t]);
+                if constexpr (HAS_GATE) {
+                    acc_g[t] += dot_q4_reg<QTYPE, VDR>(gw, s.y[t]);
+                }
+            }
+        }
+    };
+
+    StepPack cur = load_it(0);
+    if (n_chunks == 1) {
+        compute_it(cur);
+    } else if (n_chunks == 4) {
+#pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            StepPack nxt = load_it(it + 1);
+            __builtin_amdgcn_sched_barrier(0);
+            compute_it(cur);
+            __builtin_amdgcn_sched_barrier(0);
+            cur = nxt;
+        }
+        compute_it(cur);
+    } else if (n_chunks == 8) {
+#pragma unroll
+        for (int it = 0; it < 7; ++it) {
+            StepPack nxt = load_it(it + 1);
+            __builtin_amdgcn_sched_barrier(0);
+            compute_it(cur);
+            __builtin_amdgcn_sched_barrier(0);
+            cur = nxt;
+        }
+        compute_it(cur);
+    } else {
+#pragma unroll 4
+        for (int it = 0; it < n_chunks - 1; ++it) {
+            StepPack nxt = load_it(it + 1);
+            __builtin_amdgcn_sched_barrier(0);
+            compute_it(cur);
+            __builtin_amdgcn_sched_barrier(0);
+            cur = nxt;
+        }
+        compute_it(cur);
+    }
+
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (EXACT_T || t < T) {
+            float res = w32_sum(acc_u[t]);
+            if constexpr (HAS_GATE) {
+                res *= fast_silu_f32(w32_sum(acc_g[t]));
+            }
+            if (lane == 0) {
+                dst[(size_t) t * stride_col_dst + row] = res * out_scale;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, w_gate, y_q8_1, dst, K, N, T, row_bytes, stride_col_dst, out_scale);
+#endif
+}
+
+template <ggml_type QTYPE, int VDR, int WARPS_PER_ROW, bool HAS_GATE, int MAX_T, bool EXACT_T>
+__launch_bounds__(32 * WARPS_PER_ROW)
+static __global__ void dense_q4_splitk_swpipe_k(
+        const uint8_t * __restrict__ w_up,
+        const uint8_t * __restrict__ w_gate,
+        const block_q8_1 * __restrict__ y_q8_1,
+        float * __restrict__ dst,
+        const int32_t K,
+        const int32_t N,
+        const int32_t T,
+        const size_t row_bytes,
+        const size_t stride_col_dst,
+        const float out_scale) {
+#if GFX1151_SWPIPE_DEV
+    const int row = blockIdx.x;
+    if (row >= N) {
+        return;
+    }
+    __shared__ float s_red_u[WARPS_PER_ROW][MAX_T];
+    __shared__ float s_red_g[HAS_GATE ? WARPS_PER_ROW : 1][MAX_T];
+
+    constexpr int blks_per_step = (VDR == 2) ? 16 : 8;
+    const int w_sub    = threadIdx.y;
+    const int lane     = threadIdx.x;
+    const int nblk_y   = K / 32;
+    const int n_chunks = K / (VDR * 256);
+    const int iters    = (n_chunks - w_sub + WARPS_PER_ROW - 1) / WARPS_PER_ROW;
+
+    const uint8_t * up_row = w_up + (size_t) row * row_bytes;
+    const uint8_t * g_row  = HAS_GATE ? (w_gate + (size_t) row * row_bytes) : nullptr;
+
+    float acc_u[MAX_T] = {0.0f};
+    float acc_g[MAX_T] = {0.0f};
+
+    if (iters > 0) {
+        struct StepPack {
+            RawLaneQ4<VDR> u, g;
+            RawYQ4<VDR>    y[MAX_T];
+        };
+        auto load_k = [&](int k_idx) __attribute__((always_inline)) {
+            StepPack s;
+            s.u = load_q4_lane<QTYPE, VDR>(up_row, k_idx, lane);
+            if constexpr (HAS_GATE) {
+                s.g = load_q4_lane<QTYPE, VDR>(g_row, k_idx, lane);
+            }
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                const int safe_t = EXACT_T ? t : min(t, T - 1);
+                s.y[t] = load_y_q4_lane<VDR>(y_q8_1 + safe_t * nblk_y + k_idx * blks_per_step, lane);
+            }
+            return s;
+        };
+        auto compute_k = [&](const StepPack & s) __attribute__((always_inline)) {
+            const UnpackedQ4<VDR> uw = unpack_q4_lane<QTYPE, VDR>(s.u);
+            UnpackedQ4<VDR> gw;
+            if constexpr (HAS_GATE) {
+                gw = unpack_q4_lane<QTYPE, VDR>(s.g);
+            }
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (EXACT_T || t < T) {
+                    acc_u[t] += dot_q4_reg<QTYPE, VDR>(uw, s.y[t]);
+                    if constexpr (HAS_GATE) {
+                        acc_g[t] += dot_q4_reg<QTYPE, VDR>(gw, s.y[t]);
+                    }
+                }
+            }
+        };
+
+        StepPack cur = load_k(w_sub);
+#pragma unroll 4
+        for (int it = 0; it < iters - 1; ++it) {
+            StepPack nxt = load_k(w_sub + (it + 1) * WARPS_PER_ROW);
+            __builtin_amdgcn_sched_barrier(0);
+            compute_k(cur);
+            __builtin_amdgcn_sched_barrier(0);
+            cur = nxt;
+        }
+        compute_k(cur);
+
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (EXACT_T || t < T) {
+                acc_u[t] = w32_sum(acc_u[t]);
+                if constexpr (HAS_GATE) {
+                    acc_g[t] = w32_sum(acc_g[t]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            s_red_u[w_sub][t] = acc_u[t];
+            if constexpr (HAS_GATE) {
+                s_red_g[w_sub][t] = acc_g[t];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (w_sub == 0 && lane == 0) {
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (EXACT_T || t < T) {
+                float sum_u = 0.0f, sum_g = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WARPS_PER_ROW; ++w) {
+                    sum_u += s_red_u[w][t];
+                    if constexpr (HAS_GATE) {
+                        sum_g += s_red_g[w][t];
+                    }
+                }
+                float res = sum_u;
+                if constexpr (HAS_GATE) {
+                    res *= fast_silu_f32(sum_g);
+                }
+                dst[(size_t) t * stride_col_dst + row] = res * out_scale;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, w_gate, y_q8_1, dst, K, N, T, row_bytes, stride_col_dst, out_scale);
+#endif
+}
+
+template <bool HAS_GATE, int MAX_T, bool EXACT_T>
+__launch_bounds__(128)
+static __global__ void dense_q6_K_4w_swpipe_k(
+        const uint8_t * __restrict__ w_up,
+        const uint8_t * __restrict__ w_gate,
+        const block_q8_1 * __restrict__ y_q8_1,
+        float * __restrict__ dst,
+        const int32_t K,
+        const int32_t N,
+        const int32_t T,
+        const size_t row_bytes,
+        const size_t stride_col_dst,
+        const float out_scale) {
+#if GFX1151_SWPIPE_DEV
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= N) {
+        return;
+    }
+    const int lane    = threadIdx.x;
+    const int half_id = lane >> 4;
+    const int sub     = lane & 15;
+    const int nblk_y  = K / 32;
+    const int n_super = K / 256;
+    const int n_pairs = (n_super + 1) / 2;
+
+    const uint8_t * up_row = w_up + (size_t) row * row_bytes;
+    const uint8_t * g_row  = HAS_GATE ? (w_gate + (size_t) row * row_bytes) : nullptr;
+
+    struct StepPack {
+        RawLaneQ6K u, g;
+        RawYQ6K    y[MAX_T];
+    };
+
+    auto load_kp = [&](int kp) __attribute__((always_inline)) {
+        const int kbx = min(2 * kp + half_id, n_super - 1);
+        StepPack s;
+        s.u = load_q6k_lane(up_row, kbx, sub);
+        if constexpr (HAS_GATE) {
+            s.g = load_q6k_lane(g_row, kbx, sub);
+        }
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            const int safe_t = EXACT_T ? t : min(t, T - 1);
+            s.y[t] = load_y_q6k_lane(y_q8_1 + safe_t * nblk_y + kbx * 8, sub);
+        }
+        return s;
+    };
+
+    float acc_u[MAX_T] = {0.0f};
+    float acc_g[MAX_T] = {0.0f};
+
+    auto compute_kp = [&](const StepPack & s, int kp) __attribute__((always_inline)) {
+        if (2 * kp + half_id >= n_super) {
+            return;
+        }
+        const UnpackedQ6K uw = unpack_q6k_lane(s.u, sub);
+        UnpackedQ6K gw;
+        if constexpr (HAS_GATE) {
+            gw = unpack_q6k_lane(s.g, sub);
+        }
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (EXACT_T || t < T) {
+                acc_u[t] += dot_q6k_reg(uw, s.y[t]);
+                if constexpr (HAS_GATE) {
+                    acc_g[t] += dot_q6k_reg(gw, s.y[t]);
+                }
+            }
+        }
+    };
+
+    StepPack cur = load_kp(0);
+#pragma unroll 4
+    for (int kp = 0; kp < n_pairs - 1; ++kp) {
+        StepPack nxt = load_kp(kp + 1);
+        __builtin_amdgcn_sched_barrier(0);
+        compute_kp(cur, kp);
+        __builtin_amdgcn_sched_barrier(0);
+        cur = nxt;
+    }
+    compute_kp(cur, n_pairs - 1);
+
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (EXACT_T || t < T) {
+            float res = w32_sum(acc_u[t]);
+            if constexpr (HAS_GATE) {
+                res *= fast_silu_f32(w32_sum(acc_g[t]));
+            }
+            if (lane == 0) {
+                dst[(size_t) t * stride_col_dst + row] = res * out_scale;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, w_gate, y_q8_1, dst, K, N, T, row_bytes, stride_col_dst, out_scale);
+#endif
+}
+
 static bool tensor_is_local_gpu(int dev, const ggml_tensor * t) {
     if (!t) {
         return false;
@@ -1797,7 +2271,55 @@ static void dispatch_dense_swpipe_t(
             dense_q5_K_4w_swpipe_k<HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
                 u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
         }
+    } else if (src0_up->type == GGML_TYPE_Q6_K) {
+        dense_q6_K_4w_swpipe_k<HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+            u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+    } else if (src0_up->type == GGML_TYPE_MXFP4) {
+        if ((K % 512) == 0) {
+            if (N <= 512 && K >= 4096) {
+                dense_q4_splitk_swpipe_k<GGML_TYPE_MXFP4, 2, 4, HAS_GATE, MAX_T, EXACT_T><<<dim3(N), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+            } else {
+                dense_q4_4w_swpipe_k<GGML_TYPE_MXFP4, 2, HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+            }
+        } else {
+            dense_q4_4w_swpipe_k<GGML_TYPE_MXFP4, 1, HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+                u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+        }
+    } else if (src0_up->type == GGML_TYPE_Q4_0) {
+        if ((K % 512) == 0) {
+            if (N <= 512 && K >= 4096) {
+                dense_q4_splitk_swpipe_k<GGML_TYPE_Q4_0, 2, 4, HAS_GATE, MAX_T, EXACT_T><<<dim3(N), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+            } else {
+                dense_q4_4w_swpipe_k<GGML_TYPE_Q4_0, 2, HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+            }
+        } else {
+            dense_q4_4w_swpipe_k<GGML_TYPE_Q4_0, 1, HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+                u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+        }
+    } else if (src0_up->type == GGML_TYPE_IQ4_NL) {
+        if ((K % 512) == 0) {
+            if (N <= 512 && K >= 4096) {
+                dense_q4_splitk_swpipe_k<GGML_TYPE_IQ4_NL, 2, 4, HAS_GATE, MAX_T, EXACT_T><<<dim3(N), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+            } else {
+                dense_q4_4w_swpipe_k<GGML_TYPE_IQ4_NL, 2, HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+            }
+        } else {
+            dense_q4_4w_swpipe_k<GGML_TYPE_IQ4_NL, 1, HAS_GATE, MAX_T, EXACT_T><<<dim3((N + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
+                u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
+        }
     }
+}
+
+static size_t dense_type_req_align(ggml_type t) {
+    if (t == GGML_TYPE_Q5_K)  return 16;
+    if (t == GGML_TYPE_MXFP4) return 1;
+    return 2;
 }
 
 static bool dense_common_supported(int dev, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, bool has_extra_fusion) {
@@ -1807,7 +2329,8 @@ static bool dense_common_supported(int dev, const ggml_tensor * src0, const ggml
     if (!tensor_is_local_gpu(dev, src0) || !tensor_is_local_gpu(dev, src1) || !tensor_is_local_gpu(dev, dst)) {
         return false;
     }
-    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q5_K) {
+    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
+        src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL) {
         return false;
     }
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
@@ -1830,7 +2353,7 @@ static bool dense_common_supported(int dev, const ggml_tensor * src0, const ggml
     if (src1->nb[0] != ggml_type_size(src1->type) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    const size_t req_align = (src0->type == GGML_TYPE_Q5_K) ? 16 : 2;
+    const size_t req_align = dense_type_req_align(src0->type);
     if ((reinterpret_cast<uintptr_t>(src0->data) % req_align) != 0) {
         return false;
     }
@@ -1999,7 +2522,7 @@ bool ggml_cuda_gfx1151_swpipe_mul_mat_swiglu(
     if (src0_gate->type != src0_up->type || !ggml_are_same_shape(src0_up, src0_gate) || !ggml_are_same_stride(src0_up, src0_gate)) {
         return false;
     }
-    const size_t req_align = (src0_gate->type == GGML_TYPE_Q5_K) ? 16 : 2;
+    const size_t req_align = swpipe1151::dense_type_req_align(src0_gate->type);
     if ((reinterpret_cast<uintptr_t>(src0_gate->data) % req_align) != 0) {
         return false;
     }
