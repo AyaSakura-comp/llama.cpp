@@ -400,7 +400,8 @@ static __global__ void __launch_bounds__(128) ssm_conv4_replay_vec4_f32(
         const uint8_t * __restrict__ x_ptr,   size_t x_nb1,   size_t x_nb2,
         const float   * __restrict__ w_ptr,
         uint8_t       * __restrict__ out_ptr, size_t out_nb1, size_t out_nb2,
-        int C4, int64_t N) {
+        uint8_t       * __restrict__ hist_dst_ptr, size_t hist_dst_nb1, size_t hist_dst_nb2,
+        int C4, int64_t N, int64_t hist_col_start) {
     const int c4  = (int) blockIdx.x * 128 + (int) threadIdx.x;
     const int seq = (int) blockIdx.z;
     if (c4 >= C4) {
@@ -437,8 +438,27 @@ static __global__ void __launch_bounds__(128) ssm_conv4_replay_vec4_f32(
     float4 v1 = read_in(t0 - 2);
     float4 v2 = read_in(t0 - 1);
 
+    uint8_t * hist_s = hist_dst_ptr ? (hist_dst_ptr + (size_t) seq * hist_dst_nb2 + (size_t) c * sizeof(float)) : nullptr;
+    if (hist_s != nullptr) {
+        if (0 >= hist_col_start) {
+            *reinterpret_cast<float4 *>(hist_s + (size_t) (0 - hist_col_start) * hist_dst_nb1) = v0;
+        }
+        if (1 >= hist_col_start) {
+            *reinterpret_cast<float4 *>(hist_s + (size_t) (1 - hist_col_start) * hist_dst_nb1) = v1;
+        }
+        if (2 >= hist_col_start) {
+            *reinterpret_cast<float4 *>(hist_s + (size_t) (2 - hist_col_start) * hist_dst_nb1) = v2;
+        }
+    }
+
     for (int64_t t = t0; t < t1; ++t) {
         const float4 x = *reinterpret_cast<const float4 *>(x_s + (size_t) t * x_nb1);
+        if (hist_s != nullptr) {
+            const int64_t col = 3 + t;
+            if (col >= hist_col_start) {
+                *reinterpret_cast<float4 *>(hist_s + (size_t) (col - hist_col_start) * hist_dst_nb1) = x;
+            }
+        }
         float4 s;
         s.x = fmaf(v0.x, w0.x, fmaf(v1.x, w1.x, fmaf(v2.x, w2.x, x.x * w3.x)));
         s.y = fmaf(v0.y, w0.y, fmaf(v1.y, w1.y, fmaf(v2.y, w2.y, x.y * w3.y)));
@@ -592,27 +612,35 @@ void ggml_cuda_op_ssm_conv_replay(
     const int64_t n_dst  = cpy_node->ne[1];
     cudaStream_t  stream = ctx.stream();
 
+    const bool    fuse_hist      = (N <= 64 && n_conv == 3 && n_dst >= 1 && n_dst <= n_conv + N);
+    const int64_t hist_col_start = n_conv + N - n_dst;
+    uint8_t *     hist_ptr       = fuse_hist ? (uint8_t *) cpy_node->data : nullptr;
+
     const dim3 grid((unsigned) ((C4 + 127) / 128), (unsigned) ((N + 63) / 64), (unsigned) S);
     if (silu_node != nullptr) {
         ssm_conv4_replay_vec4_f32<true><<<grid, 128, 0, stream>>>(
             (const uint8_t *) win->data, win->nb[1], win->nb[2],
             (const uint8_t *) x->data,   x->nb[1],   x->nb[2],
             (const float   *) w->data,
-            (uint8_t       *) out->data, out->nb[1], out->nb[2], C4, N);
+            (uint8_t       *) out->data, out->nb[1], out->nb[2],
+            hist_ptr, cpy_node->nb[1], cpy_node->nb[2], C4, N, hist_col_start);
     } else {
         ssm_conv4_replay_vec4_f32<false><<<grid, 128, 0, stream>>>(
             (const uint8_t *) win->data, win->nb[1], win->nb[2],
             (const uint8_t *) x->data,   x->nb[1],   x->nb[2],
             (const float   *) w->data,
-            (uint8_t       *) out->data, out->nb[1], out->nb[2], C4, N);
+            (uint8_t       *) out->data, out->nb[1], out->nb[2],
+            hist_ptr, cpy_node->nb[1], cpy_node->nb[2], C4, N, hist_col_start);
     }
 
-    const dim3 hist_grid((unsigned) ((C4 + 127) / 128), (unsigned) n_dst, (unsigned) S);
-    replay_conv_update_hist_vec4_f32<<<hist_grid, 128, 0, stream>>>(
-        (const uint8_t *) win->data,      win->nb[1],      win->nb[2],
-        (const uint8_t *) x->data,        x->nb[1],        x->nb[2],
-        (uint8_t       *) cpy_node->data, cpy_node->nb[1], cpy_node->nb[2],
-        C4, n_conv, n_conv + N - n_dst);
+    if (!fuse_hist) {
+        const dim3 hist_grid((unsigned) ((C4 + 127) / 128), (unsigned) n_dst, (unsigned) S);
+        replay_conv_update_hist_vec4_f32<<<hist_grid, 128, 0, stream>>>(
+            (const uint8_t *) win->data,      win->nb[1],      win->nb[2],
+            (const uint8_t *) x->data,        x->nb[1],        x->nb[2],
+            (uint8_t       *) cpy_node->data, cpy_node->nb[1], cpy_node->nb[2],
+            C4, n_conv, n_conv + N - n_dst);
+    }
 }
 
 static __global__ void __launch_bounds__(128) ple_dilated_conv_silu_vec4_f32(

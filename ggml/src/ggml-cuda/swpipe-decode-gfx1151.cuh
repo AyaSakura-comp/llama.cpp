@@ -11,15 +11,61 @@ bool ggml_cuda_gfx1151_swpipe_enabled();
 // non-temporal streaming loads (slc dlc) on large matrices (>= 4 MiB) to preserve
 // 32 MiB MALL & 2 MiB GL2 cache residency.
 // Supports GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4,
-// GGML_TYPE_Q4_0, and GGML_TYPE_IQ4_NL, optional epilogue scale, and optional
-// pre-matmul sigmoid(gate) multiplication.
+// GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, and GGML_TYPE_BF16,
+// optional epilogue scale, optional pre-matmul sigmoid(gate) multiplication,
+// and optional pre-matmul SiLU (for K=256 inline HC up-projection).
 bool ggml_cuda_gfx1151_swpipe_mul_mat(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst,
         float out_scale = 1.0f,
-        const ggml_tensor * sigmoid_gate = nullptr);
+        const ggml_tensor * sigmoid_gate = nullptr,
+        bool apply_silu = false);
+
+// Per-graph y_q8_1 reuse cache lifecycle hooks (called by ggml-cuda.cu graph evaluator).
+void ggml_cuda_gfx1151_swpipe_ycache_invalidate(ggml_backend_cuda_context & ctx);
+uint64_t ggml_cuda_gfx1151_swpipe_ycache_gen(ggml_backend_cuda_context & ctx);
+void ggml_cuda_gfx1151_swpipe_ycache_on_write(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+
+// Fused GDN decay gate: dst = ssm_a * softplus(alpha + dt_bias).
+bool ggml_cuda_gfx1151_swpipe_gdn_decay_gate(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * alpha,
+        const ggml_tensor * dt_bias,
+        const ggml_tensor * ssm_a,
+        ggml_tensor * dst);
+
+// Fused Shared-Expert scalar gate + scale + residual add:
+// dst = moe_out + shexp_out * sigmoid(dot(gate_w, x))  for gate_w [K, 1], x [K, T].
+bool ggml_cuda_gfx1151_swpipe_shexp_gate_mul_add(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * gate_w,
+        const ggml_tensor * x,
+        const ggml_tensor * shexp_out,
+        const ggml_tensor * moe_out,
+        ggml_tensor * dst);
+
+// Fused RMSNorm * weight + inline Q8_1 quantization directly into the per-context y_q8_1 cache
+// when followed immediately by a quantized swpipe MUL_MAT (e.g. hc_*_norm -> hc_*_down_inject).
+bool ggml_cuda_gfx1151_swpipe_rms_norm_mul_q8_1(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms_node,
+        ggml_tensor * mul_node,
+        int32_t next_k,
+        int32_t next_t);
+
+// Fused Hyper-Connection Up-Projection + Gated Stream Mix for decode (T = 1..8):
+//   [UNARY(SILU) ->] MUL_MAT(w_up [256, 4*n_embd], lo [256, T]) -> RESHAPE -> DSV4_HC_PRE
+// Supports Q8_0, Q4_0, MXFP4, IQ4_NL with register-resident inline q8_1 + dp4a.
+bool ggml_cuda_gfx1151_swpipe_hc_up_pre_gated(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up,
+        const ggml_tensor * lo_in,
+        const ggml_tensor * xn_3d,
+        ggml_tensor * dst,
+        float scale,
+        bool apply_silu_in);
 
 // Fused dual-projection Dense Gate + Up + SwiGLU decode kernel (M = 1..8)
 // for shared experts (Q8_0 / Q5_K).
