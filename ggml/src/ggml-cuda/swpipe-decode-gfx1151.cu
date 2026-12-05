@@ -3,14 +3,20 @@
 #include "vecdotq.cuh"
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
+#include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 bool ggml_cuda_gfx1151_swpipe_enabled() {
 #if defined(GGML_USE_HIP)
@@ -3120,6 +3126,238 @@ static bool tensor_is_local_gpu(int dev, const ggml_tensor * t) {
 }
 
 // ============================================================================
+// Decode-Only Shadow Weight Overlay (LLAMA_DECODE_SHADOW_GGUF)
+// Keeps full-precision Q8_0 weights for WMMA Prefill (M > 8) while overlaying
+// compact MXFP4 / Q4_0 / IQ4_NL / Q6_K shadow weights for Decode (T = 1..8).
+// ============================================================================
+struct DecodeShadowEntry {
+    void *    d_ptr  = nullptr;
+    ggml_type type   = GGML_TYPE_COUNT;
+    int64_t   ne0    = 0;
+    int64_t   ne1    = 0;
+    size_t    nb0    = 0;
+    size_t    nb1    = 0;
+    size_t    nbytes = 0;
+};
+
+struct DecodeShadowStore {
+    std::mutex                                                      mtx;
+    std::atomic<int>                                                state{0}; // 0=uninit, 1=ready, -1=disabled/failed
+    int                                                             device = -1;
+    uint8_t *                                                       d_arena = nullptr;
+    size_t                                                          arena_bytes = 0;
+    std::unordered_map<std::string, DecodeShadowEntry>              by_name;
+    std::unordered_map<const void *, std::unique_ptr<ggml_tensor>>  ptr_cache;
+    std::unordered_map<const void *, bool>                          neg_cache;
+};
+
+static DecodeShadowStore g_decode_shadow;
+
+static const char * decode_shadow_gguf_path() {
+    static const char * p = []() -> const char * {
+        const char * env = std::getenv("LLAMA_DECODE_SHADOW_GGUF");
+        return (env && env[0] != '\0') ? env : nullptr;
+    }();
+    return p;
+}
+
+static bool is_shadow_quant_type(ggml_type t) {
+    return t == GGML_TYPE_MXFP4 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q6_K;
+}
+
+static void init_decode_shadow_locked(int device, const char * path) {
+    struct ggml_context * meta_ctx = nullptr;
+    struct gguf_init_params gparams = { /*no_alloc=*/ true, /*ctx=*/ &meta_ctx };
+    struct gguf_context * gctx = gguf_init_from_file(path, gparams);
+    if (!gctx || !meta_ctx) {
+        fprintf(stderr, "swpipe1151: failed to open LLAMA_DECODE_SHADOW_GGUF=%s\n", path);
+        if (gctx) gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        g_decode_shadow.state.store(-1, std::memory_order_release);
+        return;
+    }
+
+    struct PendingTensor {
+        std::string name;
+        ggml_type   type;
+        int64_t     ne0;
+        int64_t     ne1;
+        size_t      nb0;
+        size_t      nb1;
+        size_t      nbytes;
+        size_t      file_off;
+        size_t      arena_off;
+    };
+
+    const size_t data_off = gguf_get_data_offset(gctx);
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+    std::vector<PendingTensor> pending;
+    pending.reserve(512);
+    size_t total_aligned = 0;
+
+    for (int64_t idx = 0; idx < n_tensors; ++idx) {
+        const char * name = gguf_get_tensor_name(gctx, idx);
+        if (!name || std::strstr(name, "embd") != nullptr) {
+            continue;
+        }
+        const ggml_tensor * t = ggml_get_tensor(meta_ctx, name);
+        if (!t || !is_shadow_quant_type(t->type)) {
+            continue;
+        }
+        if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] < 256 || (t->ne[0] % 256) != 0) {
+            continue;
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        const size_t aligned_off = (total_aligned + 63ULL) & ~63ULL;
+        pending.push_back(PendingTensor{
+            std::string(name),
+            t->type,
+            t->ne[0],
+            t->ne[1],
+            t->nb[0],
+            t->nb[1],
+            nbytes,
+            data_off + gguf_get_tensor_offset(gctx, idx),
+            aligned_off,
+        });
+        total_aligned = aligned_off + nbytes;
+    }
+
+    gguf_free(gctx);
+    ggml_free(meta_ctx);
+
+    if (pending.empty() || total_aligned == 0) {
+        fprintf(stderr, "swpipe1151: no eligible shadow tensors in %s\n", path);
+        g_decode_shadow.state.store(-1, std::memory_order_release);
+        return;
+    }
+
+    FILE * fp = std::fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "swpipe1151: fopen failed for %s\n", path);
+        g_decode_shadow.state.store(-1, std::memory_order_release);
+        return;
+    }
+
+    uint8_t * d_arena = nullptr;
+    if (hipMalloc(reinterpret_cast<void **>(&d_arena), total_aligned) != hipSuccess) {
+        fprintf(stderr, "swpipe1151: hipMalloc(%zu bytes) failed for decode shadow\n", total_aligned);
+        std::fclose(fp);
+        g_decode_shadow.state.store(-1, std::memory_order_release);
+        return;
+    }
+
+    std::vector<uint8_t> host_buf;
+    bool ok = true;
+    for (const auto & pt : pending) {
+        if (host_buf.size() < pt.nbytes) {
+            host_buf.resize(pt.nbytes);
+        }
+        if (fseeko(fp, static_cast<off_t>(pt.file_off), SEEK_SET) != 0 ||
+            std::fread(host_buf.data(), 1, pt.nbytes, fp) != pt.nbytes) {
+            ok = false;
+            break;
+        }
+        if (hipMemcpy(d_arena + pt.arena_off, host_buf.data(), pt.nbytes, hipMemcpyHostToDevice) != hipSuccess) {
+            ok = false;
+            break;
+        }
+        g_decode_shadow.by_name.emplace(pt.name, DecodeShadowEntry{
+            d_arena + pt.arena_off, pt.type, pt.ne0, pt.ne1, pt.nb0, pt.nb1, pt.nbytes
+        });
+    }
+    std::fclose(fp);
+
+    if (!ok) {
+        fprintf(stderr, "swpipe1151: failed reading/uploading shadow tensors from %s\n", path);
+        (void) hipFree(d_arena);
+        g_decode_shadow.by_name.clear();
+        g_decode_shadow.state.store(-1, std::memory_order_release);
+        return;
+    }
+
+    g_decode_shadow.device      = device;
+    g_decode_shadow.d_arena     = d_arena;
+    g_decode_shadow.arena_bytes = total_aligned;
+    g_decode_shadow.state.store(1, std::memory_order_release);
+    fprintf(stderr, "swpipe1151: decode-shadow active: loaded %zu tensors (%.1f MiB) from %s\n",
+            pending.size(), static_cast<double>(total_aligned) / (1024.0 * 1024.0), path);
+}
+
+static const ggml_tensor * resolve_decode_shadow(int device, const ggml_tensor * src0, cudaStream_t stream) {
+    const char * path = decode_shadow_gguf_path();
+    if (!path || !src0 || src0->view_src != nullptr || src0->name[0] == '\0' ||
+        src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return src0;
+    }
+    if (src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return src0;
+    }
+
+    int st = g_decode_shadow.state.load(std::memory_order_acquire);
+    if (st == -1) {
+        return src0;
+    }
+    if (st == 0) {
+        // Only trigger lazy shadow arena load for non-shadow weights (e.g. Q8_0 primary model)
+        // and strictly outside HIP Graph stream capture.
+        if (src0->type != GGML_TYPE_Q8_0) {
+            return src0;
+        }
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone) {
+            return src0;
+        }
+        std::lock_guard<std::mutex> lk(g_decode_shadow.mtx);
+        if (g_decode_shadow.state.load(std::memory_order_relaxed) == 0) {
+            init_decode_shadow_locked(device, path);
+        }
+        st = g_decode_shadow.state.load(std::memory_order_acquire);
+        if (st != 1) {
+            return src0;
+        }
+    }
+
+    if (g_decode_shadow.device != device) {
+        return src0;
+    }
+
+    std::lock_guard<std::mutex> lk(g_decode_shadow.mtx);
+    auto it = g_decode_shadow.ptr_cache.find(src0->data);
+    if (it != g_decode_shadow.ptr_cache.end()) {
+        const ggml_tensor * cached = it->second.get();
+        if (cached->ne[0] == src0->ne[0] && cached->ne[1] == src0->ne[1]) {
+            return cached;
+        }
+    }
+    if (g_decode_shadow.neg_cache.find(src0->data) != g_decode_shadow.neg_cache.end()) {
+        return src0;
+    }
+
+    auto nit = g_decode_shadow.by_name.find(src0->name);
+    if (nit == g_decode_shadow.by_name.end() ||
+        nit->second.ne0 != src0->ne[0] || nit->second.ne1 != src0->ne[1] ||
+        nit->second.type == src0->type) {
+        g_decode_shadow.neg_cache.emplace(src0->data, true);
+        return src0;
+    }
+
+    const auto & e = nit->second;
+    auto synth = std::make_unique<ggml_tensor>();
+    *synth = *src0;
+    synth->type   = e.type;
+    synth->buffer = nullptr;
+    synth->data   = e.d_ptr;
+    synth->nb[0]  = e.nb0;
+    synth->nb[1]  = e.nb1;
+    synth->nb[2]  = e.nbytes;
+    synth->nb[3]  = e.nbytes;
+    const ggml_tensor * ret = synth.get();
+    g_decode_shadow.ptr_cache[src0->data] = std::move(synth);
+    return ret;
+}
+
+// ============================================================================
 // Host Dispatchers
 // ============================================================================
 
@@ -3606,6 +3844,7 @@ bool ggml_cuda_gfx1151_swpipe_mul_mat(
     }
 
     const bool has_extra = (out_scale != 1.0f || sigmoid_gate != nullptr || apply_silu);
+    src0 = swpipe1151::resolve_decode_shadow(ctx.device, src0, stream);
     if (!swpipe1151::dense_common_supported(ctx.device, src0, src1, dst, has_extra)) {
         return false;
     }
@@ -3917,6 +4156,8 @@ bool ggml_cuda_gfx1151_swpipe_hc_up_pre_gated(
     if (!ggml_cuda_gfx1151_swpipe_enabled()) {
         return false;
     }
+    cudaStream_t stream = ctx.stream();
+    w_up = swpipe1151::resolve_decode_shadow(ctx.device, w_up, stream);
     if (!swpipe1151::tensor_is_local_gpu(ctx.device, w_up) ||
         !swpipe1151::tensor_is_local_gpu(ctx.device, lo_in) ||
         !swpipe1151::tensor_is_local_gpu(ctx.device, xn_3d) ||
@@ -3956,7 +4197,6 @@ bool ggml_cuda_gfx1151_swpipe_hc_up_pre_gated(
     if (w_up->buffer && ggml_backend_buffer_get_usage(w_up->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
-    cudaStream_t stream = ctx.stream();
     const int32_t Ti    = static_cast<int32_t>(T);
     if (apply_silu_in) {
         if (Ti == 1)      swpipe1151::dispatch_hc_up_pre_gated_t<true, 1, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
@@ -3985,6 +4225,15 @@ bool ggml_cuda_gfx1151_swpipe_mul_mat_swiglu(
         const ggml_tensor * src1,
         ggml_tensor * dst) {
 #if defined(GGML_USE_HIP)
+    cudaStream_t stream = ctx.stream();
+    {
+        const ggml_tensor * sh_up   = swpipe1151::resolve_decode_shadow(ctx.device, src0_up,   stream);
+        const ggml_tensor * sh_gate = swpipe1151::resolve_decode_shadow(ctx.device, src0_gate, stream);
+        if (sh_up->type == sh_gate->type) {
+            src0_up   = sh_up;
+            src0_gate = sh_gate;
+        }
+    }
     if (!swpipe1151::dense_common_supported(ctx.device, src0_up, src1, dst, true) ||
         !swpipe1151::tensor_is_local_gpu(ctx.device, src0_gate)) {
         return false;
@@ -4003,7 +4252,6 @@ bool ggml_cuda_gfx1151_swpipe_mul_mat_swiglu(
     const int32_t K = static_cast<int32_t>(src0_up->ne[0]);
     const int32_t T = static_cast<int32_t>(src1->ne[1]);
 
-    cudaStream_t stream = ctx.stream();
     const size_t  nblk_need    = (size_t) T * (K / 32);
     const size_t  ts_src1      = ggml_type_size(src1->type);
     const int64_t stride_col_x = src1->nb[1] / ts_src1;
