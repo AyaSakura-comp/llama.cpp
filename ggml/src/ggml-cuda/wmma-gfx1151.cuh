@@ -10,13 +10,17 @@ uint64_t ggml_cuda_gfx1151_wmma_x16cache_gen(ggml_backend_cuda_context & ctx);
 void     ggml_cuda_gfx1151_wmma_x16cache_on_write(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 
 // Returns true if handled on RDNA 3.5 WMMA (Q8_0, Q5_K, BF16, F32 dense matmuls for prefill M >= 64).
+// Optional rms_norm_w + rms_norm_eps + rms_head_dim fuses per-head RMSNorm * w_norm * sigmoid(gate) -> X16.
 bool ggml_cuda_gfx1151_wmma_mul_mat(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst,
         float out_scale = 1.0f,
-        const ggml_tensor * sigmoid_gate = nullptr);
+        const ggml_tensor * sigmoid_gate = nullptr,
+        const ggml_tensor * rms_norm_w = nullptr,
+        float rms_norm_eps = 0.0f,
+        int rms_head_dim = 0);
 
 // Fused dual-projection SwiGLU: dst = silu(gate @ x) * (up @ x) for dense Q8_0 / Q5_K weights (M >= 64).
 bool ggml_cuda_gfx1151_wmma_mul_mat_swiglu(
@@ -73,3 +77,15 @@ bool ggml_cuda_gfx1151_wmma_moe_glu_down(
         const ggml_tensor * moe_weights = nullptr,
         const ggml_tensor * moe_expert_scale = nullptr,
         ggml_tensor * dst_reduced = nullptr);
+
+// Prefill Shared-Expert Gate+Mul+Add Fusion (T > 8):
+//   dst = moe_out + sigmoid(gate_w @ x) * shexp_out
+// Reads x from the 2-entry LRU MALL X16 cache when present (falling back to F32 x), eliminating
+// mul_mat_vec_f + sigmoid + k_bin_bcast<mul> + 67 MB intermediate DRAM write/read of k_bin_bcast<add>.
+bool ggml_cuda_gfx1151_wmma_shexp_gate_mul_add(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * gate_w,
+        const ggml_tensor * x,
+        const ggml_tensor * shexp_out,
+        const ggml_tensor * moe_out,
+        ggml_tensor * dst);

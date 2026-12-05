@@ -394,14 +394,17 @@ void ggml_cuda_op_ssm_conv_direct(
 // Replay-mode Direct Coalesced float4 GDN Conv1D (k=4) + PLE Dilated Depthwise Conv1D
 // Eliminates CONCAT + TRANSPOSE + CONT [+ IM2COL + MUL_MAT + PERMUTE + CONT] memory roundtrips!
 // =================================================================================================
-template <bool apply_silu>
+template <bool apply_silu, bool fuse_qk_l2 = false>
 static __global__ void __launch_bounds__(128) ssm_conv4_replay_vec4_f32(
         const uint8_t * __restrict__ win_ptr, size_t win_nb1, size_t win_nb2,
         const uint8_t * __restrict__ x_ptr,   size_t x_nb1,   size_t x_nb2,
         const float   * __restrict__ w_ptr,
         uint8_t       * __restrict__ out_ptr, size_t out_nb1, size_t out_nb2,
         uint8_t       * __restrict__ hist_dst_ptr, size_t hist_dst_nb1, size_t hist_dst_nb2,
-        int C4, int64_t N, int64_t hist_col_start) {
+        int C4, int64_t N, int64_t hist_col_start,
+        uint8_t       * __restrict__ q_out_ptr = nullptr, size_t q_nb2 = 0, size_t q_nb3 = 0,
+        uint8_t       * __restrict__ k_out_ptr = nullptr, size_t k_nb2 = 0, size_t k_nb3 = 0,
+        int q_ch = 0, int k_ch = 0, float q_eps = 0.0f, float q_scale = 1.0f, float k_eps = 0.0f, float k_scale = 1.0f) {
     const int c4  = (int) blockIdx.x * 128 + (int) threadIdx.x;
     const int seq = (int) blockIdx.z;
     if (c4 >= C4) {
@@ -426,6 +429,26 @@ static __global__ void __launch_bounds__(128) ssm_conv4_replay_vec4_f32(
     const uint8_t * win_s = win_ptr + (size_t) seq * win_nb2 + (size_t) c * sizeof(float);
     const uint8_t * x_s   = x_ptr   + (size_t) seq * x_nb2   + (size_t) c * sizeof(float);
     uint8_t       * out_s = out_ptr + (size_t) seq * out_nb2 + (size_t) c * sizeof(float);
+    uint8_t       * qk_s  = nullptr;
+    size_t          qk_nb = 0;
+    float           qk_eps = 0.0f;
+    float           qk_sc  = 1.0f;
+    bool            is_qk  = false;
+    if constexpr (fuse_qk_l2) {
+        if (c < q_ch) {
+            is_qk  = true;
+            qk_s   = q_out_ptr + (size_t) seq * q_nb3 + (size_t) c * sizeof(float);
+            qk_nb  = q_nb2;
+            qk_eps = q_eps;
+            qk_sc  = q_scale;
+        } else if (c < q_ch + k_ch) {
+            is_qk  = true;
+            qk_s   = k_out_ptr + (size_t) seq * k_nb3 + (size_t) (c - q_ch) * sizeof(float);
+            qk_nb  = k_nb2;
+            qk_eps = k_eps;
+            qk_sc  = k_scale;
+        }
+    }
 
     auto read_in = [&](int64_t t) -> float4 {
         if (t >= 0) {
@@ -470,7 +493,23 @@ static __global__ void __launch_bounds__(128) ssm_conv4_replay_vec4_f32(
             s.z = ggml_cuda_op_silu_single(s.z);
             s.w = ggml_cuda_op_silu_single(s.w);
         }
-        *reinterpret_cast<float4 *>(out_s + (size_t) t * out_nb1) = s;
+        if constexpr (fuse_qk_l2) {
+            if (is_qk) {
+                // Uniform across entire wave32 (32 lanes x 4 floats = exact 128-dim Q/K head)
+                float ss = s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+                ss = warp_reduce_sum<32>(ss);
+                const float inv = rsqrtf(ss * (1.0f / 128.0f) + qk_eps) * qk_sc;
+                s.x *= inv;
+                s.y *= inv;
+                s.z *= inv;
+                s.w *= inv;
+                *reinterpret_cast<float4 *>(qk_s + (size_t) t * qk_nb) = s;
+            } else {
+                *reinterpret_cast<float4 *>(out_s + (size_t) t * out_nb1) = s;
+            }
+        } else {
+            *reinterpret_cast<float4 *>(out_s + (size_t) t * out_nb1) = s;
+        }
         v0 = v1;
         v1 = v2;
         v2 = x;
@@ -598,7 +637,15 @@ void ggml_cuda_op_ssm_conv_replay(
         const ggml_tensor * concat_node,
         ggml_tensor * cpy_node,
         const ggml_tensor * conv_node,
-        ggml_tensor * silu_node) {
+        ggml_tensor * silu_node,
+        ggml_tensor * q_out_node,
+        ggml_tensor * k_out_node,
+        float q_eps,
+        float q_scale,
+        float k_eps,
+        float k_scale,
+        int q_ch,
+        int k_ch) {
     const ggml_tensor * win = concat_node->src[0];
     const ggml_tensor * x   = concat_node->src[1];
     const ggml_tensor * w   = conv_node->src[1];
@@ -617,15 +664,25 @@ void ggml_cuda_op_ssm_conv_replay(
     uint8_t *     hist_ptr       = fuse_hist ? (uint8_t *) cpy_node->data : nullptr;
 
     const dim3 grid((unsigned) ((C4 + 127) / 128), (unsigned) ((N + 63) / 64), (unsigned) S);
-    if (silu_node != nullptr) {
-        ssm_conv4_replay_vec4_f32<true><<<grid, 128, 0, stream>>>(
+    if (silu_node != nullptr && q_out_node != nullptr && k_out_node != nullptr) {
+        ssm_conv4_replay_vec4_f32<true, true><<<grid, 128, 0, stream>>>(
+            (const uint8_t *) win->data, win->nb[1], win->nb[2],
+            (const uint8_t *) x->data,   x->nb[1],   x->nb[2],
+            (const float   *) w->data,
+            (uint8_t       *) out->data, out->nb[1], out->nb[2],
+            hist_ptr, cpy_node->nb[1], cpy_node->nb[2], C4, N, hist_col_start,
+            (uint8_t *) q_out_node->data, q_out_node->nb[2], q_out_node->nb[3],
+            (uint8_t *) k_out_node->data, k_out_node->nb[2], k_out_node->nb[3],
+            q_ch, k_ch, q_eps, q_scale, k_eps, k_scale);
+    } else if (silu_node != nullptr) {
+        ssm_conv4_replay_vec4_f32<true, false><<<grid, 128, 0, stream>>>(
             (const uint8_t *) win->data, win->nb[1], win->nb[2],
             (const uint8_t *) x->data,   x->nb[1],   x->nb[2],
             (const float   *) w->data,
             (uint8_t       *) out->data, out->nb[1], out->nb[2],
             hist_ptr, cpy_node->nb[1], cpy_node->nb[2], C4, N, hist_col_start);
     } else {
-        ssm_conv4_replay_vec4_f32<false><<<grid, 128, 0, stream>>>(
+        ssm_conv4_replay_vec4_f32<false, false><<<grid, 128, 0, stream>>>(
             (const uint8_t *) win->data, win->nb[1], win->nb[2],
             (const uint8_t *) x->data,   x->nb[1],   x->nb[2],
             (const float   *) w->data,

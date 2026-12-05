@@ -326,16 +326,20 @@ def build_qwen4_prefill_roofline_table(db_path: str, slice_range: str, n_tokens:
             return "MoE Weighted Reduce (BF16)"
         if "wmma_gemm_f16_q8_bk64_128x256" in name or "wmma_gemm_f16_q8_db32_128x256" in name or "wmma_gemm_f16_q5k_bk64_128x256" in name:
             return "Dense Q8/Q5K WMMA (128x256)"
-        if "pack_act_f16_padded" in name:
+        if "pack_act_f16_padded" in name or "pack_rms_norm_sigmul_128_f16_padded" in name:
             return "Dense Act Pre-Pack (FP16)"
         if "wmma_hc_up_pre_gated" in name:
             return "HC Up + Pre-Gated WMMA"
-        if "wmma_gemm_f32_q8_1pass_32x272" in name or "wmma_gemm_f16_q8_1pass_64x272" in name:
+        if "wmma_gemm_f32_q8_1pass_32x272" in name or "wmma_gemm_f16_q8_1pass_64x272" in name or "wmma_splitk_reduce_f32" in name:
             return "HC Down-Inject WMMA"
         if "wmma_gemm_swiglu_quant" in name or "wmma_gemm_swiglu_f16_q8_128x128" in name:
             return "Shared Expert SwiGLU WMMA"
-        if "wmma_gemm_bf16x2" in name or "wmma_gemm_quant_kernel" in name:
+        if ("wmma_gemm_bf16x2" in name or "wmma_gemm_quant_kernel" in name or
+                "wmma_gemm_f16_f32_bk64_64x256" in name or "wmma_gemm_bf16_f32_bk64_128x256" in name or
+                "wmma_gemm_f16_q8_bk64_64x64" in name):
             return "Other Dense WMMA (BF16/Q)"
+        if "shexp_gate_mul_add_prefill" in name:
+            return "Elementwise Add/Mul Bcast"
         if "flash_attn_prefill_" in name or "compact_mask_gfx1151" in name or "pack_q_hi16_gfx1151" in name or "flash_attn_ext_f16" in name:
             return "QSA FlashAttn (Sparse+Dense)"
         if "gdn_single" in name:

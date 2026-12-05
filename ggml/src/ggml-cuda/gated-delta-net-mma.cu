@@ -541,6 +541,7 @@ template <int V> struct alignas(128) shared_f16_c32 {
     float lower[C * C];
     float io[C * V];
     float prefix[C], beta[C];
+    float exp_p[C], exp_end_sub[C];
 
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
@@ -611,9 +612,13 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
 
     const int vt0  = tid >> 4;        // 0..15
     const int vcol = (tid & 15) << 2; // 0, 4, .., 60
+    const bool nt_out = (a.n_tokens >= 512);
 
-    float4 next_q, next_k, next_v0, next_v1;
-    read_qk(warp, next_q, next_k);
+    float4 next_q[C / warps], next_k[C / warps], next_v0, next_v1;
+#pragma unroll
+    for (int j = 0; j < C / warps; ++j) {
+        read_qk(warp + warps * j, next_q[j], next_k[j]);
+    }
     next_v0 = read_v4(vt0, vcol);
     next_v1 = read_v4(vt0 + 16, vcol);
 
@@ -623,13 +628,8 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
         for (int j = 0; j < C / warps; ++j) {
             const int t = warp + warps * j;
             const int d = 4 * lane;
-            float4 q, k;
-            if (j == 0) {
-                q = next_q;
-                k = next_k;
-            } else {
-                read_qk(t0 + t, q, k);
-            }
+            const float4 q = next_q[j];
+            const float4 k = next_k[j];
             s.q.store2(t, d,     make_float2(q.x * a.scale, q.y * a.scale));
             s.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
             s.k.store2(t, d,     make_float2(k.x, k.y));
@@ -649,8 +649,11 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
                     g += previous;
                 }
             }
-            s.prefix[t] = g;
-            s.beta[t]   = beta;
+            const float g_last = ggml_cuda_shfl(g, valid - 1, warp_size);
+            s.prefix[t]      = g;
+            s.beta[t]        = beta;
+            s.exp_p[t]       = __expf(g);
+            s.exp_end_sub[t] = __expf(g_last - g);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -658,7 +661,10 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
         }
         __syncthreads();
         if (t0 + C < a.n_tokens) {
-            read_qk(t0 + C + warp, next_q, next_k);
+#pragma unroll
+            for (int j = 0; j < C / warps; ++j) {
+                read_qk(t0 + C + warp + warps * j, next_q[j], next_k[j]);
+            }
             next_v0 = read_v4(t0 + C + vt0, vcol);
             next_v1 = read_v4(t0 + C + vt0 + 16, vcol);
         }
@@ -679,7 +685,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
             for (int i = 0; i < acc::ne; ++i) {
                 const int rr = rb + acc::get_i(i);
                 const int cc = cb + acc::get_j(i);
-                const float val = rr < valid && cc <= rr ? x.x[i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                const float val = rr < valid && cc <= rr ? x.x[i] * __expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
                 if (gram) {
                     if (cc < rr) {
                         s.lower[s.lower_index(rr, cc)] = val * s.beta[rr];
@@ -704,7 +710,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
             for (int i = 0; i < acc::ne; ++i) {
                 const int t = tr + acc::get_i(i);
                 const int v = vc + acc::get_j(i);
-                const float decay = expf(s.prefix[t]);
+                const float decay = s.exp_p[t];
                 const float vv    = s.io[t * V + v];
                 s.delta.store(v, t, s.beta[t] * (vv - decay * ks.x[i]));
                 base_output.x[i] = decay * qs.x[i];
@@ -753,11 +759,12 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
             const int t = i / V;
             const int v = i % V;
             const float x = t < valid ? (float) s.scratch.post.solved.v[s.scratch.post.solved.index(v, t)] : 0.f;
-            s.delta.store(v, t, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+            s.delta.store(v, t, x * s.exp_end_sub[t]);
         }
         __syncthreads();
 
-        // Phase 5: Coalesced float4 global store of out + 2x2 tiled state update S = decay*S + K^T * delta
+        // Phase 5: Coalesced float4 global store of out (NT on prefill to protect MALL Q/K/V) + 2x2 tiled state update
+        using f32x4_nt = float __attribute__((ext_vector_type(4)));
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int t = vt0 + p * 16;
@@ -765,13 +772,17 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_f16_c32(ggml_cu
                 const float4 ov = *reinterpret_cast<const float4 *>(s.io + t * V + vcol);
                 float * dst_p = out + (t0 + t) * a.H * D + vcol;
                 if (((uintptr_t) dst_p & 15) == 0) {
-                    *reinterpret_cast<float4 *>(dst_p) = ov;
+                    if (nt_out) {
+                        __builtin_nontemporal_store(f32x4_nt{ov.x, ov.y, ov.z, ov.w}, reinterpret_cast<f32x4_nt *>(dst_p));
+                    } else {
+                        *reinterpret_cast<float4 *>(dst_p) = ov;
+                    }
                 } else {
                     dst_p[0] = ov.x; dst_p[1] = ov.y; dst_p[2] = ov.z; dst_p[3] = ov.w;
                 }
             }
         }
-        const float decay = expf(s.prefix[valid - 1]);
+        const float decay = s.exp_p[valid - 1];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
 #pragma unroll

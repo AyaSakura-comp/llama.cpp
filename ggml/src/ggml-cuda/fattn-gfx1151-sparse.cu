@@ -33,8 +33,9 @@ constexpr float LOG2E = 1.44269504088896341f;
 #if defined(GGML_USE_HIP)
 
 #if defined(RDNA3)
-typedef _Float16 h16 __attribute__((ext_vector_type(16)));
-typedef float    f8  __attribute__((ext_vector_type(8)));
+typedef _Float16 h16   __attribute__((ext_vector_type(16)));
+typedef float    f8    __attribute__((ext_vector_type(8)));
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 
 static __device__ __forceinline__ f8 wmma_f16_f32(h16 a, h16 b, f8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
@@ -1023,9 +1024,11 @@ static __global__ void flash_attn_prefill_ntok16_gfx1151(const prefill_params p)
     const char * mbase = (const char *) p.mask + (int64_t) m_stream * p.m_nb3;
 
     // 8 waves load 16 KV cells in ONLY 2 passes (cell w and w+8) -> only 16 VGPRs for pk/pv!
-    uint4 pk0, pk1, pv0, pv1;
+    // Use native u32x4 (not uint4 HIP_vector_base) & extract packed mask bits directly from raw0/raw1
+    // BEFORE issuing KV global_load_b128s so LLVM never emits s_waitcnt vmcnt(0) on pk/pv before softmax + 16 PV WMMAs!
+    u32x4 pk0, pk1, pv0, pv1;
     _Float16 pm_val;
-    uint16_t pm_bits = 0;
+    uint32_t pm_bits01 = 0u;
 
     auto gload = [&](int c0, int kv_end, bool use_packed_mask) {
         const int d8 = lane * 8;
@@ -1033,53 +1036,71 @@ static __global__ void flash_attn_prefill_ntok16_gfx1151(const prefill_params p)
         const int ci1 = c0 + w + 8;
         int cell0 = -1, cell1 = -1;
         if constexpr (SPARSE) {
-            if (ci0 < kv_end) cell0 = use_packed_mask ? (idx_list[ci0] & 0xFFFF) : idx_list[ci0];
-            if (ci1 < kv_end) cell1 = use_packed_mask ? (idx_list[ci1] & 0xFFFF) : idx_list[ci1];
+            uint32_t mb0 = 0u, mb1 = 0u;
+            if (ci0 < kv_end) {
+                const uint32_t raw0 = (uint32_t) idx_list[ci0];
+                cell0 = use_packed_mask ? (int) (raw0 & 0xFFFFu) : (int) raw0;
+                mb0   = raw0 >> 16;
+            }
+            if (ci1 < kv_end) {
+                const uint32_t raw1 = (uint32_t) idx_list[ci1];
+                cell1 = use_packed_mask ? (int) (raw1 & 0xFFFFu) : (int) raw1;
+                mb1   = raw1 >> 16;
+            }
+            if (use_packed_mask) {
+                pm_bits01 = mb0 | (mb1 << 16);
+            } else {
+                pm_val = (_Float16) (-INFINITY);
+                const int mt  = t >> 4;
+                const int mc  = t & 15;
+                const int tok = tok0 + mt;
+                const int ci  = c0 + mc;
+                if (tok < p.nq && ci < kv_end) {
+                    const int mcell = idx_list[ci];
+                    if (mcell >= 0) {
+                        pm_val = *(const _Float16 *) (mbase + (int64_t) tok * p.m_nb1 + (int64_t) mcell * 2);
+                    }
+                }
+            }
         } else {
             if (ci0 < kv_end) cell0 = ci0;
             if (ci1 < kv_end) cell1 = ci1;
-        }
-        pk0 = (cell0 >= 0) ? *(const uint4 *) (kbase + (int64_t) cell0 * p.k_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
-        pv0 = (cell0 >= 0) ? *(const uint4 *) (vbase + (int64_t) cell0 * p.v_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
-        pk1 = (cell1 >= 0) ? *(const uint4 *) (kbase + (int64_t) cell1 * p.k_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
-        pv1 = (cell1 >= 0) ? *(const uint4 *) (vbase + (int64_t) cell1 * p.v_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
-
-        if constexpr (SPARSE) {
-            if (use_packed_mask) {
-                if (t < BN) {
-                    pm_bits = (c0 + t < kv_end) ? (uint16_t) ((uint32_t) idx_list[c0 + t] >> 16) : 0u;
-                }
-                return;
+            pm_val = (_Float16) (-INFINITY);
+            const int mt  = t >> 4;
+            const int mc  = t & 15;
+            const int tok = tok0 + mt;
+            const int ci  = c0 + mc;
+            if (tok < p.nq && ci < kv_end) {
+                pm_val = *(const _Float16 *) (mbase + (int64_t) tok * p.m_nb1 + (int64_t) ci * 2);
             }
         }
-        pm_val = (_Float16) (-INFINITY);
-        const int mt  = t >> 4; // 0..15
-        const int mc  = t & 15; // 0..15
-        const int tok = tok0 + mt;
-        const int ci  = c0 + mc;
-        if (tok < p.nq && ci < kv_end) {
-            const int mcell = SPARSE ? idx_list[ci] : ci;
-            if (mcell >= 0) {
-                pm_val = *(const _Float16 *) (mbase + (int64_t) tok * p.m_nb1 + (int64_t) mcell * 2);
-            }
-        }
+        __builtin_amdgcn_sched_barrier(0);
+        const u32x4 z4 = u32x4{0, 0, 0, 0};
+        pk0 = (cell0 >= 0) ? *(const u32x4 *) (kbase + (int64_t) cell0 * p.k_nb1 + d8 * 2) : z4;
+        pv0 = (cell0 >= 0) ? *(const u32x4 *) (vbase + (int64_t) cell0 * p.v_nb1 + d8 * 2) : z4;
+        pk1 = (cell1 >= 0) ? *(const u32x4 *) (kbase + (int64_t) cell1 * p.k_nb1 + d8 * 2) : z4;
+        pv1 = (cell1 >= 0) ? *(const u32x4 *) (vbase + (int64_t) cell1 * p.v_nb1 + d8 * 2) : z4;
+        __builtin_amdgcn_sched_barrier(0);
     };
 
     auto lstore = [&](bool use_packed_mask) {
         const int d8 = lane * 8;
-        *(uint4 *) (Ks + w * QS + d8)       = pk0;
-        *(uint4 *) (Ks + (w + 8) * QS + d8) = pk1;
-        const _Float16 * vh0 = (const _Float16 *) &pv0;
-        const _Float16 * vh1 = (const _Float16 *) &pv1;
+        *(u32x4 *) (Ks + w * QS + d8)       = pk0;
+        *(u32x4 *) (Ks + (w + 8) * QS + d8) = pk1;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            Vt[vt_off(d8 + e) + w]     = vh0[e];
-            Vt[vt_off(d8 + e) + w + 8] = vh1[e];
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t w0 = pv0[e];
+            const uint32_t w1 = pv1[e];
+            Vt[vt_off(d8 + 2 * e + 0) + w]     = __builtin_bit_cast(_Float16, (uint16_t) (w0 & 0xFFFFu));
+            Vt[vt_off(d8 + 2 * e + 1) + w]     = __builtin_bit_cast(_Float16, (uint16_t) (w0 >> 16));
+            Vt[vt_off(d8 + 2 * e + 0) + w + 8] = __builtin_bit_cast(_Float16, (uint16_t) (w1 & 0xFFFFu));
+            Vt[vt_off(d8 + 2 * e + 1) + w + 8] = __builtin_bit_cast(_Float16, (uint16_t) (w1 >> 16));
         }
         if constexpr (SPARSE) {
             if (use_packed_mask) {
-                if (t < BN) {
-                    Ms_bits[t] = pm_bits;
+                if (lane == 0) {
+                    Ms_bits[w]     = (uint16_t) (pm_bits01 & 0xFFFFu);
+                    Ms_bits[w + 8] = (uint16_t) (pm_bits01 >> 16);
                 }
                 return;
             }
@@ -1105,10 +1126,6 @@ static __global__ void flash_attn_prefill_ntok16_gfx1151(const prefill_params p)
         __syncthreads();
 
         for (int c0 = 0; c0 < kv_end; c0 += BN) {
-            if (c0 + BN < kv_end) {
-                gload(c0 + BN, kv_end, use_packed_mask);
-            }
-
             // S^T = K @ Q^T: lower D=0..159 from Qs_lo LDS, upper D=160..255 pre-scaled FP16 hot from L1!
             f8 s = f8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 5
@@ -1125,6 +1142,12 @@ static __global__ void flash_attn_prefill_ntok16_gfx1151(const prefill_params p)
                 const uint32_t qw[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
                 const h16 b = __builtin_bit_cast(h16, qw);
                 s = wmma_f16_f32(a, b, s);
+            }
+
+            // Launch next KV tile global loads AFTER Q_hi L1 loads so in-order vmcnt never drains pk/pv early;
+            // all of softmax + 16 PV WMMAs (100% LDS, zero global loads) now overlap 100% with KV DRAM/MALL fetches!
+            if (c0 + BN < kv_end) {
+                gload(c0 + BN, kv_end, use_packed_mask);
             }
 
             float mx = -INFINITY;

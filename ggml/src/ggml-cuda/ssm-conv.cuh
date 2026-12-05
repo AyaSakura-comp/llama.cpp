@@ -35,7 +35,15 @@ void ggml_cuda_op_ssm_conv_replay(
         const ggml_tensor * concat_node,
         ggml_tensor * cpy_node,
         const ggml_tensor * conv_node,
-        ggml_tensor * silu_node);
+        ggml_tensor * silu_node,
+        ggml_tensor * q_out_node = nullptr,
+        ggml_tensor * k_out_node = nullptr,
+        float q_eps = 0.0f,
+        float q_scale = 1.0f,
+        float k_eps = 0.0f,
+        float k_scale = 1.0f,
+        int q_ch = 0,
+        int k_ch = 0);
 
 bool ggml_cuda_op_ple_conv_replay_supported(
         const ggml_tensor * concat_node,
