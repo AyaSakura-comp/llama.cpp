@@ -3466,6 +3466,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_gfx1151_swpipe_ycache_invalidate(*cuda_ctx);
+            ggml_cuda_gfx1151_wmma_x16cache_invalidate(*cuda_ctx);
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3519,13 +3520,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 const uint64_t ygen_before = ggml_cuda_gfx1151_swpipe_ycache_gen(*cuda_ctx);
+                const uint64_t xgen_before = ggml_cuda_gfx1151_wmma_x16cache_gen(*cuda_ctx);
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
-                    if (ggml_cuda_gfx1151_swpipe_ycache_gen(*cuda_ctx) == ygen_before) {
-                        for (int k = i; k <= i + nodes_to_skip; ++k) {
-                            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                    const bool check_yc = (ggml_cuda_gfx1151_swpipe_ycache_gen(*cuda_ctx) == ygen_before);
+                    const bool check_xc = (ggml_cuda_gfx1151_wmma_x16cache_gen(*cuda_ctx) == xgen_before);
+                    for (int k = i; k <= i + nodes_to_skip; ++k) {
+                        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                            if (check_yc) {
                                 ggml_cuda_gfx1151_swpipe_ycache_on_write(*cuda_ctx, cgraph->nodes[k]);
+                            }
+                            if (check_xc) {
+                                ggml_cuda_gfx1151_wmma_x16cache_on_write(*cuda_ctx, cgraph->nodes[k]);
                             }
                         }
                     }
@@ -3563,6 +3570,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (ggml_cuda_gfx1151_swpipe_ycache_gen(*cuda_ctx) == ygen_before) {
                     ggml_cuda_gfx1151_swpipe_ycache_on_write(*cuda_ctx, node);
+                }
+                if (ggml_cuda_gfx1151_wmma_x16cache_gen(*cuda_ctx) == xgen_before) {
+                    ggml_cuda_gfx1151_wmma_x16cache_on_write(*cuda_ctx, node);
                 }
 
                 if (!is_concurrent_event_active) {

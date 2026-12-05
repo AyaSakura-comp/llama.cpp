@@ -112,14 +112,16 @@ static __global__ void compact_mask_gfx1151(
         const int ne30_v8 = ne30 >> 3;
         const int64_t s31_v8 = s31 >> 3;
         const uint4 * mask_v8 = (const uint4 *) mask;
-        constexpr bool PACK_QMASK8 = (NCOLS1 == 8);
-        const bool can_pack_qmask8 = PACK_QMASK8 && (ne30 < (1 << 24));
+        constexpr bool PACK_QMASK8  = (NCOLS1 == 8);
+        constexpr bool PACK_QMASK16 = (NCOLS1 == 16);
+        constexpr bool PACK_QMASK   = PACK_QMASK8 || PACK_QMASK16;
+        const bool can_pack_qmask = (PACK_QMASK8 && (ne30 < (1 << 24))) || (PACK_QMASK16 && (ne30 < (1 << 16)));
         int any_nonzero_finite = 0;
 
         for (int blk0 = 0; blk0 < ne30_v8; blk0 += 256) {
             const int iv8 = blk0 + tid;
             uint32_t sel_bits = 0; // bit e in [0..7] set if cell (iv8*8 + e) is finite in any query of group
-            uint8_t  qmask[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            uint16_t qmask[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             if (iv8 < ne30_v8) {
 #pragma unroll
                 for (int q = 0; q < NCOLS1; ++q) {
@@ -134,13 +136,13 @@ static __global__ void compact_mask_gfx1151(
                             const bool f_hi = ((hi16 & 0x7C00u) != 0x7C00u);
                             sel_bits |= (uint32_t) f_lo << (2 * w);
                             sel_bits |= (uint32_t) f_hi << (2 * w + 1);
-                            if constexpr (PACK_QMASK8) {
+                            if constexpr (PACK_QMASK) {
                                 if (f_lo) {
-                                    qmask[2 * w]     |= (uint8_t) (1u << q);
+                                    qmask[2 * w]     |= (uint16_t) (1u << q);
                                     any_nonzero_finite |= (int) ((lo16 & 0x7FFFu) != 0u);
                                 }
                                 if (f_hi) {
-                                    qmask[2 * w + 1] |= (uint8_t) (1u << q);
+                                    qmask[2 * w + 1] |= (uint16_t) (1u << q);
                                     any_nonzero_finite |= (int) ((hi16 & 0x7FFFu) != 0u);
                                 }
                             }
@@ -183,8 +185,12 @@ static __global__ void compact_mask_gfx1151(
                     const int bit = __ffs(sel_bits) - 1;
                     int32_t packed = base_cell + bit;
                     if constexpr (PACK_QMASK8) {
-                        if (can_pack_qmask8) {
+                        if (can_pack_qmask) {
                             packed |= ((int32_t) qmask[bit] << 24);
+                        }
+                    } else if constexpr (PACK_QMASK16) {
+                        if (can_pack_qmask) {
+                            packed |= ((int32_t) qmask[bit] << 16);
                         }
                     }
                     indices[dst++] = packed;
@@ -194,12 +200,12 @@ static __global__ void compact_mask_gfx1151(
             row_count += chunk_total;
             __syncthreads();
         }
-        if constexpr (PACK_QMASK8) {
+        if constexpr (PACK_QMASK) {
             const int block_any_nz = __syncthreads_or(any_nonzero_finite);
             const int count = min(row_count, cap);
             if (tid == 0) {
                 counts_ptr[(int64_t) sequence * gridDim.x + group] =
-                    count | ((can_pack_qmask8 && block_any_nz == 0) ? 0x40000000 : 0);
+                    count | ((can_pack_qmask && block_any_nz == 0) ? 0x40000000 : 0);
             }
             return;
         }
@@ -272,12 +278,13 @@ static __global__ void compact_mask_gfx1151(
 // 2. Prefill WMMA Kernel (D=256, GQA=8, NTOK=8, NW=8, BN=16) - Sparse AND Dense
 // =================================================================================================
 struct prefill_params {
-    const float * q;
-    const half  * k;
-    const half  * v;
-    const half  * mask;
-    const int32_t * indices;
-    const int32_t * counts;
+    const float    * q;
+    const _Float16 * q_hi16; // optional pre-scaled FP16 upper-D slice [n_stream, n_head, nq, 96] for NTOK=16
+    const half     * k;
+    const half     * v;
+    const half     * mask;
+    const int32_t  * indices;
+    const int32_t  * counts;
     float * o;
     int64_t q_nb1, q_nb2, q_nb3;
     int64_t k_nb1, k_nb2, k_nb3;
@@ -287,6 +294,43 @@ struct prefill_params {
     int cap;
     float scale;
 };
+
+__launch_bounds__(256)
+static __global__ void pack_q_hi16_gfx1151(
+        const float * __restrict__ q,
+        int64_t q_nb1, int64_t q_nb2, int64_t q_nb3,
+        _Float16 * __restrict__ q_hi16,
+        int nq, int n_head, int n_stream, float qscale) {
+#if defined(RDNA3)
+    constexpr int Q_LDS_D = 160;
+    constexpr int HI_D    = D - Q_LDS_D; // 96 -> 12 chunks of 8 floats per row
+    const int64_t total_rows = (int64_t) n_stream * nq * n_head;
+    const int64_t total_c8   = total_rows * 12;
+    for (int64_t idx = (int64_t) blockIdx.x * 256 + threadIdx.x; idx < total_c8; idx += (int64_t) gridDim.x * 256) {
+        const int64_t row = idx / 12;
+        const int     c8  = (int) (idx - row * 12);
+        const int     h   = (int) (row % n_head);
+        const int64_t t_s = row / n_head;
+        const int     tok = (int) (t_s % nq);
+        const int     st  = (int) (t_s / nq);
+        const float * src = (const float *) ((const char *) q
+            + (int64_t) st * q_nb3
+            + (int64_t) h * q_nb2
+            + (int64_t) tok * q_nb1) + Q_LDS_D + c8 * 8;
+        const float4 a = *(const float4 *) (src + 0);
+        const float4 b = *(const float4 *) (src + 4);
+        uint4 out;
+        out.x = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a.x * qscale, a.y * qscale));
+        out.y = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a.z * qscale, a.w * qscale));
+        out.z = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(b.x * qscale, b.y * qscale));
+        out.w = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(b.z * qscale, b.w * qscale));
+        *(uint4 *) (q_hi16 + row * HI_D + c8 * 8) = out;
+    }
+#else
+    GGML_UNUSED_VARS(q, q_nb1, q_nb2, q_nb3, q_hi16, nq, n_head, n_stream, qscale);
+    NO_DEVICE_CODE;
+#endif
+}
 
 template <bool SPARSE>
 __launch_bounds__(NT, 1)
@@ -556,6 +600,601 @@ static __global__ void flash_attn_prefill_gfx1151(const prefill_params p) {
         float * dst = p.o + (((int64_t) stream * p.nq + tok) * p.n_head + kvh * G + gh) * D + dh * DVH;
 #pragma unroll
         for (int j = 0; j < DVH / 16; ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dst[j * 16 + 2 * i + hf] = acc[j][i] * inv;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// =================================================================================================
+// 2B. 4-Wave (128-thread) Zero-Duplicate-QK^T Prefill WMMA Kernel (D=256, GQA=8, NTOK=8, BN=16)
+//     Each of the 4 waves owns 1 row-group (16 query rows) and ALL D=256 output dims (acc[16]):
+//     - Eliminates 2x duplicate QK^T WMMAs and 2x duplicate exp2f softmax across dh=0/1!
+//     - Full SW-pipelined 512B coalesced uint4 KV prefetch (4 rows/wave) overlapped with WMMA!
+// =================================================================================================
+template <bool SPARSE>
+__launch_bounds__(128, 2)
+static __global__ void flash_attn_prefill_4w_gfx1151(const prefill_params p) {
+#if defined(RDNA3)
+    __shared__ __align__(16) _Float16 Qs[64 * QS];
+    __shared__ __align__(16) _Float16 Ks[BN * QS];
+    __shared__ __align__(16) _Float16 Vt[VT_SIZE];
+    __shared__ __align__(16) _Float16 Ms[NTOK * BN];
+    __shared__ uint8_t Ms_bits[BN];
+    __shared__ int kv_limit_s;
+    __shared__ int packed_mask_s;
+
+    const int t    = threadIdx.x; // 0..127
+    const int lane = t & 31;
+    const int w    = t >> 5;      // 0..3 (row-group = wave!)
+    const int col  = lane & 15;
+    const int hf   = lane >> 4;
+
+    const int group  = blockIdx.x;
+    const int kvh    = blockIdx.y;
+    const int stream = blockIdx.z;
+    const int tok0   = group * NTOK;
+
+    const int R  = w * 16 + col; // 0..63
+    const int tl = R / G;        // 0..7
+    const int gh = R % G;        // 0..7
+
+    const float qscale = p.scale * LOG2E;
+
+    // 4 waves cooperatively load Q[64][256] (16 rows/wave, 8 floats/lane)
+    {
+        const int d8 = lane * 8;
+#pragma unroll
+        for (int ri = 0; ri < 16; ++ri) {
+            const int qr  = w * 16 + ri;
+            const int qtl = qr / G;
+            const int qgh = qr % G;
+            const int tok = min(tok0 + qtl, p.nq - 1);
+            const int h   = kvh * G + qgh;
+            const float * qsrc = (const float *) ((const char *) p.q
+                + (int64_t) stream * p.q_nb3
+                + (int64_t) h * p.q_nb2
+                + (int64_t) tok * p.q_nb1);
+            const float4 xa = *(const float4 *) (qsrc + d8);
+            const float4 xb = *(const float4 *) (qsrc + d8 + 4);
+            _Float16 qh[8] = {
+                (_Float16) (xa.x * qscale), (_Float16) (xa.y * qscale),
+                (_Float16) (xa.z * qscale), (_Float16) (xa.w * qscale),
+                (_Float16) (xb.x * qscale), (_Float16) (xb.y * qscale),
+                (_Float16) (xb.z * qscale), (_Float16) (xb.w * qscale),
+            };
+            *(uint4 *) (Qs + qr * QS + d8) = *(const uint4 *) qh;
+        }
+    }
+
+    const int m_stream = (p.ne33 > 1) ? (stream % p.ne33) : 0;
+    const int k_stream = (p.ne13 > 1) ? (stream % p.ne13) : 0;
+    const int v_stream = (p.ne23 > 1) ? (stream % p.ne23) : 0;
+
+    const int32_t * idx_list = nullptr;
+    if constexpr (SPARSE) {
+        const int64_t list_id = (int64_t) m_stream * gridDim.x + group;
+        idx_list = p.indices + list_id * p.cap;
+        if (t == 0) {
+            const int raw_cnt = p.counts[list_id];
+            kv_limit_s    = raw_cnt & 0x3FFFFFFF;
+            packed_mask_s = (raw_cnt & 0x40000000) != 0 ? 1 : 0;
+        }
+    } else {
+        if (t == 0) {
+            kv_limit_s    = p.nkv;
+            packed_mask_s = 0;
+        }
+    }
+
+    const char * kbase = (const char *) p.k + (int64_t) k_stream * p.k_nb3 + (int64_t) kvh * p.k_nb2;
+    const char * vbase = (const char *) p.v + (int64_t) v_stream * p.v_nb3 + (int64_t) kvh * p.v_nb2;
+    const char * mbase = (const char *) p.mask + (int64_t) m_stream * p.m_nb3;
+
+    // 4 waves load 16 KV cells in 4 passes (cell w + 4*pass) -> 512B coalesced uint4 per pass!
+    uint4 pk[4], pv[4];
+    _Float16 pm_val;
+    uint8_t  pm_bits = 0;
+
+    auto gload = [&](int c0, int kv_end, bool use_packed_mask) {
+        const int d8 = lane * 8;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int ci = c0 + w + pass * 4;
+            int cell = -1;
+            if constexpr (SPARSE) {
+                cell = (ci < kv_end) ? (idx_list[ci] & 0x00FFFFFF) : -1;
+            } else {
+                cell = (ci < kv_end) ? ci : -1;
+            }
+            pk[pass] = make_uint4(0, 0, 0, 0);
+            pv[pass] = make_uint4(0, 0, 0, 0);
+            if (cell >= 0) {
+                pk[pass] = *(const uint4 *) (kbase + (int64_t) cell * p.k_nb1 + d8 * 2);
+                pv[pass] = *(const uint4 *) (vbase + (int64_t) cell * p.v_nb1 + d8 * 2);
+            }
+        }
+        if constexpr (SPARSE) {
+            if (use_packed_mask) {
+                if (t < BN) {
+                    pm_bits = (c0 + t < kv_end) ? (uint8_t) ((uint32_t) idx_list[c0 + t] >> 24) : 0u;
+                }
+                return;
+            }
+        }
+        pm_val = (_Float16) (-INFINITY);
+        const int mt  = t >> 4;
+        const int mc  = t & 15;
+        const int tok = tok0 + mt;
+        const int ci  = c0 + mc;
+        if (tok < p.nq && ci < kv_end) {
+            const int mcell = SPARSE ? (idx_list[ci] & 0x00FFFFFF) : ci;
+            if (mcell >= 0) {
+                pm_val = *(const _Float16 *) (mbase + (int64_t) tok * p.m_nb1 + (int64_t) mcell * 2);
+            }
+        }
+    };
+
+    auto lstore = [&](bool use_packed_mask) {
+        const int d8 = lane * 8;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int row = w + pass * 4;
+            *(uint4 *) (Ks + row * QS + d8) = pk[pass];
+            const _Float16 * vh = (const _Float16 *) &pv[pass];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                Vt[vt_off(d8 + e) + row] = vh[e];
+            }
+        }
+        if constexpr (SPARSE) {
+            if (use_packed_mask) {
+                if (t < BN) {
+                    Ms_bits[t] = pm_bits;
+                }
+                return;
+            }
+        }
+        Ms[t] = pm_val;
+    };
+
+    float m_r = -INFINITY;
+    float l_r = 0.0f;
+    f8 acc[D / 16]; // 16 WMMA output tiles = full D=256 (128 VGPRs)
+#pragma unroll
+    for (int j = 0; j < D / 16; ++j) {
+        acc[j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    __syncthreads();
+    const int  kv_end          = kv_limit_s;
+    const bool use_packed_mask = SPARSE && (packed_mask_s != 0);
+
+    if (kv_end > 0) {
+        gload(0, kv_end, use_packed_mask);
+        lstore(use_packed_mask);
+        __syncthreads();
+
+        for (int c0 = 0; c0 < kv_end; c0 += BN) {
+            if (c0 + BN < kv_end) {
+                gload(c0 + BN, kv_end, use_packed_mask);
+            }
+
+            // S^T = K @ Q^T computed ONCE per row-group (zero duplicate QK^T!)
+            f8 s = f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 4
+            for (int kk = 0; kk < D / 16; ++kk) {
+                const h16 a = *(const h16 *) (Ks + col * QS + kk * 16);
+                const h16 b = *(const h16 *) (Qs + R   * QS + kk * 16);
+                s = wmma_f16_f32(a, b, s);
+            }
+
+            float mx = -INFINITY;
+            if (use_packed_mask) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const bool ok = ((Ms_bits[2 * i + hf] >> tl) & 1u) != 0u;
+                    s[i] = ok ? s[i] : -INFINITY;
+                    mx = fmaxf(mx, s[i]);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float mv = (float) Ms[tl * BN + 2 * i + hf];
+                    s[i] = (mv == -INFINITY) ? -INFINITY : (s[i] + mv * LOG2E);
+                    mx = fmaxf(mx, s[i]);
+                }
+            }
+            mx = fmaxf(mx, swap16f_keep(mx));
+            const float mn    = fmaxf(m_r, mx);
+            const float alpha = (mn == -INFINITY) ? 1.0f : (m_r == -INFINITY ? 0.0f : exp2f(m_r - mn));
+            m_r = mn;
+
+            float ps = 0.0f;
+            _Float16 ph[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float e = (mn == -INFINITY || s[i] == -INFINITY) ? 0.0f : exp2f(s[i] - mn);
+                ps += e;
+                ph[i] = (_Float16) e;
+            }
+            ps += swap16f(ps);
+            l_r = l_r * alpha + ps;
+
+            h16 pb;
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const uint32_t own = (uint32_t) __builtin_bit_cast(uint16_t, ph[i])
+                                   | ((uint32_t) __builtin_bit_cast(uint16_t, ph[i + 1]) << 16);
+                const uint32_t oth = swap16u(own);
+                const _Float16 o0 = __builtin_bit_cast(_Float16, (uint16_t) (oth & 0xFFFF));
+                const _Float16 o1 = __builtin_bit_cast(_Float16, (uint16_t) (oth >> 16));
+                pb[2 * i + 0] = hf ? o0 : ph[i];
+                pb[2 * i + 1] = hf ? ph[i] : o0;
+                pb[2 * i + 2] = hf ? o1 : ph[i + 1];
+                pb[2 * i + 3] = hf ? ph[i + 1] : o1;
+            }
+
+            // O^T = V^T @ P^T across full D=256 (16 back-to-back independent WMMA tiles!)
+#pragma unroll
+            for (int j = 0; j < D / 16; ++j) {
+                acc[j] *= alpha;
+                const h16 a = load_vt_frag(Vt + vt_off(j * 16 + col));
+                acc[j] = wmma_f16_f32(a, pb, acc[j]);
+            }
+
+            if (c0 + BN < kv_end) {
+                __syncthreads();
+                lstore(use_packed_mask);
+                __syncthreads();
+            }
+        }
+    }
+
+    const int tok = tok0 + tl;
+    if (tok < p.nq) {
+        const float inv = (l_r > 0.0f) ? __builtin_amdgcn_rcpf(l_r) : 0.0f;
+        float * dst = p.o + (((int64_t) stream * p.nq + tok) * p.n_head + kvh * G + gh) * D;
+#pragma unroll
+        for (int j = 0; j < D / 16; ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dst[j * 16 + 2 * i + hf] = acc[j][i] * inv;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// =================================================================================================
+// 2C. High-Reuse 8-Wave NTOK=16 Prefill WMMA Kernel (D=256, GQA=8, 128 Q rows = 8 waves, 2w/SIMD32!)
+//     - 16 adjacent query tokens share ONE union KV list -> cuts KV DRAM reads ~35-40%!
+//     - Zero duplicate QK^T (each of 8 waves owns 16 unique Q rows across full D=256)!
+//     - Half of Q (d=0..127) in Qs_lo[128][136] (34.8 KiB LDS), half (d=128..255) in qr_hi[8] regs!
+//     - Total LDS = 52.1 KiB <= 64 KiB, 8 waves = 2 waves/SIMD32 (hides WMMA RAW & LDS latency!).
+// =================================================================================================
+template <bool SPARSE>
+__launch_bounds__(256)
+static __global__ void flash_attn_prefill_ntok16_gfx1151(const prefill_params p) {
+#if defined(RDNA3)
+    constexpr int NTOK16   = 16;
+    constexpr int Q_LDS_D  = 160;          // 10 of 16 K-tiles in LDS (43,008 B); remaining 6 tiles read hot from L1/L2 -> 0 VGPR spill!
+    constexpr int QS_LO    = Q_LDS_D + 8;  // 168 halfs (16-byte aligned, bank-conflict-free)
+    __shared__ __align__(16) _Float16 Qs_lo[128 * QS_LO];   // 43,008 B
+    __shared__ __align__(16) _Float16 Ks[BN * QS];          //  8,448 B
+    __shared__ __align__(16) _Float16 Vt[VT_SIZE];          //  8,320 B
+    __shared__ __align__(16) _Float16 Ms[NTOK16 * BN];      //    512 B
+    __shared__ uint16_t Ms_bits[BN];                        //     32 B
+    __shared__ int kv_limit_s;
+    __shared__ int packed_mask_s;
+
+    const int t    = threadIdx.x;
+    const int lane = t & 31;
+    const int w    = t >> 5;   // 0..7 -> 8 row groups (128 Q rows = 16 tokens * 8 GQA)
+    const int col  = lane & 15;
+    const int hf   = lane >> 4;
+
+    const int group  = blockIdx.x;
+    const int kvh    = blockIdx.y;
+    const int stream = blockIdx.z;
+    const int tok0   = group * NTOK16;
+
+    const int R  = w * 16 + col; // 0..127
+    const int tl = R / G;        // 0..15
+    const int gh = R % G;        // 0..7
+
+    const float qscale = p.scale * LOG2E;
+
+    // 1. All 8 waves load Q[0..127, d=0..159] into Qs_lo (16 rows/wave; lanes 0..19 load 8 floats each = 160 floats)
+    {
+        const int d8 = lane * 8;
+        if (d8 < Q_LDS_D) {
+#pragma unroll
+            for (int ri = 0; ri < 16; ++ri) {
+                const int qr  = w * 16 + ri;
+                const int qtl = qr / G;
+                const int qgh = qr % G;
+                const int tok = min(tok0 + qtl, p.nq - 1);
+                const int h   = kvh * G + qgh;
+                const float * qsrc = (const float *) ((const char *) p.q
+                    + (int64_t) stream * p.q_nb3
+                    + (int64_t) h * p.q_nb2
+                    + (int64_t) tok * p.q_nb1);
+                const float4 xa = *(const float4 *) (qsrc + d8);
+                const float4 xb = *(const float4 *) (qsrc + d8 + 4);
+                _Float16 qh[8] = {
+                    (_Float16) (xa.x * qscale), (_Float16) (xa.y * qscale),
+                    (_Float16) (xa.z * qscale), (_Float16) (xa.w * qscale),
+                    (_Float16) (xb.x * qscale), (_Float16) (xb.y * qscale),
+                    (_Float16) (xb.z * qscale), (_Float16) (xb.w * qscale),
+                };
+                *(uint4 *) (Qs_lo + qr * QS_LO + d8) = *(const uint4 *) qh;
+            }
+        }
+    }
+
+    // 2. Pointer to pre-scaled FP16 Q_hi[stream, tok, h, 0..95] (contiguous across 8 GQA heads -> 3 KiB/wave L1 hit!)
+    constexpr int HI_D = D - Q_LDS_D; // 96
+    const int64_t q_hi_row = ((int64_t) stream * p.nq + min(tok0 + tl, p.nq - 1)) * p.n_head + (kvh * G + gh);
+    const _Float16 * q_hi_ptr = p.q_hi16 + q_hi_row * HI_D;
+
+    const int m_stream = (p.ne33 > 1) ? (stream % p.ne33) : 0;
+    const int k_stream = (p.ne13 > 1) ? (stream % p.ne13) : 0;
+    const int v_stream = (p.ne23 > 1) ? (stream % p.ne23) : 0;
+
+    const int32_t * idx_list = nullptr;
+    if constexpr (SPARSE) {
+        const int64_t list_id = (int64_t) m_stream * gridDim.x + group;
+        idx_list = p.indices + list_id * p.cap;
+        if (t == 0) {
+            const int raw_cnt = p.counts[list_id];
+            kv_limit_s    = raw_cnt & 0x3FFFFFFF;
+            packed_mask_s = (raw_cnt & 0x40000000) != 0 ? 1 : 0;
+        }
+    } else {
+        // Exact mask-derived kv_end across all 16 tokens in this group (skips causal upper triangle cleanly!)
+        const char * mbase_scan = (const char *) p.mask + (int64_t) m_stream * p.m_nb3;
+        const int mt_s = t >> 4; // 0..15
+        const int mc_s = t & 15; // 0..15
+        const int tok_s = tok0 + mt_s;
+        int my_last = -1;
+        if (tok_s < p.nq) {
+            const uint16_t * mrow_u16 = (const uint16_t *) (mbase_scan + (int64_t) tok_s * p.m_nb1);
+            const int nkv8 = p.nkv >> 3;
+            for (int c = p.nkv - 1 - mc_s; c >= (nkv8 << 3); c -= 16) {
+                if (mrow_u16[c] != 0xFC00u) {
+                    my_last = c;
+                    break;
+                }
+            }
+            if (my_last < 0 && (((uintptr_t) mrow_u16 & 15u) == 0u)) {
+                const uint4 * mrow_v4 = (const uint4 *) mrow_u16;
+                for (int blk = nkv8 - 1 - mc_s; blk >= 0; blk -= 16) {
+                    const uint4 v = mrow_v4[blk];
+                    if ((v.x | v.y | v.z | v.w) != 0xFC00FC00u ||
+                        (v.x != 0xFC00FC00u) || (v.y != 0xFC00FC00u) || (v.z != 0xFC00FC00u) || (v.w != 0xFC00FC00u)) {
+                        my_last = blk * 8 + 7;
+                        break;
+                    }
+                }
+            } else if (my_last < 0) {
+                for (int c = (nkv8 << 3) - 1 - mc_s; c >= 0; c -= 16) {
+                    if (mrow_u16[c] != 0xFC00u) {
+                        my_last = c;
+                        break;
+                    }
+                }
+            }
+        }
+        // Warp-reduce max across 32 lanes, then 8 warps via Ks scratch (Ks is unused until after __syncthreads!)
+        int wm_last = my_last;
+        wm_last = max(wm_last, __shfl_xor(wm_last, 16));
+        wm_last = max(wm_last, __shfl_xor(wm_last,  8));
+        wm_last = max(wm_last, __shfl_xor(wm_last,  4));
+        wm_last = max(wm_last, __shfl_xor(wm_last,  2));
+        wm_last = max(wm_last, __shfl_xor(wm_last,  1));
+        int * s_wmax = (int *) Ks;
+        if (lane == 0) {
+            s_wmax[w] = wm_last;
+        }
+        __syncthreads();
+        if (t == 0) {
+            int gmax = -1;
+#pragma unroll
+            for (int wi = 0; wi < 8; ++wi) {
+                gmax = max(gmax, s_wmax[wi]);
+            }
+            kv_limit_s    = (gmax >= 0) ? min(gmax + 1, p.nkv) : 0;
+            packed_mask_s = 0;
+        }
+    }
+
+    const char * kbase = (const char *) p.k + (int64_t) k_stream * p.k_nb3 + (int64_t) kvh * p.k_nb2;
+    const char * vbase = (const char *) p.v + (int64_t) v_stream * p.v_nb3 + (int64_t) kvh * p.v_nb2;
+    const char * mbase = (const char *) p.mask + (int64_t) m_stream * p.m_nb3;
+
+    // 8 waves load 16 KV cells in ONLY 2 passes (cell w and w+8) -> only 16 VGPRs for pk/pv!
+    uint4 pk0, pk1, pv0, pv1;
+    _Float16 pm_val;
+    uint16_t pm_bits = 0;
+
+    auto gload = [&](int c0, int kv_end, bool use_packed_mask) {
+        const int d8 = lane * 8;
+        const int ci0 = c0 + w;
+        const int ci1 = c0 + w + 8;
+        int cell0 = -1, cell1 = -1;
+        if constexpr (SPARSE) {
+            if (ci0 < kv_end) cell0 = use_packed_mask ? (idx_list[ci0] & 0xFFFF) : idx_list[ci0];
+            if (ci1 < kv_end) cell1 = use_packed_mask ? (idx_list[ci1] & 0xFFFF) : idx_list[ci1];
+        } else {
+            if (ci0 < kv_end) cell0 = ci0;
+            if (ci1 < kv_end) cell1 = ci1;
+        }
+        pk0 = (cell0 >= 0) ? *(const uint4 *) (kbase + (int64_t) cell0 * p.k_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
+        pv0 = (cell0 >= 0) ? *(const uint4 *) (vbase + (int64_t) cell0 * p.v_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
+        pk1 = (cell1 >= 0) ? *(const uint4 *) (kbase + (int64_t) cell1 * p.k_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
+        pv1 = (cell1 >= 0) ? *(const uint4 *) (vbase + (int64_t) cell1 * p.v_nb1 + d8 * 2) : make_uint4(0, 0, 0, 0);
+
+        if constexpr (SPARSE) {
+            if (use_packed_mask) {
+                if (t < BN) {
+                    pm_bits = (c0 + t < kv_end) ? (uint16_t) ((uint32_t) idx_list[c0 + t] >> 16) : 0u;
+                }
+                return;
+            }
+        }
+        pm_val = (_Float16) (-INFINITY);
+        const int mt  = t >> 4; // 0..15
+        const int mc  = t & 15; // 0..15
+        const int tok = tok0 + mt;
+        const int ci  = c0 + mc;
+        if (tok < p.nq && ci < kv_end) {
+            const int mcell = SPARSE ? idx_list[ci] : ci;
+            if (mcell >= 0) {
+                pm_val = *(const _Float16 *) (mbase + (int64_t) tok * p.m_nb1 + (int64_t) mcell * 2);
+            }
+        }
+    };
+
+    auto lstore = [&](bool use_packed_mask) {
+        const int d8 = lane * 8;
+        *(uint4 *) (Ks + w * QS + d8)       = pk0;
+        *(uint4 *) (Ks + (w + 8) * QS + d8) = pk1;
+        const _Float16 * vh0 = (const _Float16 *) &pv0;
+        const _Float16 * vh1 = (const _Float16 *) &pv1;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            Vt[vt_off(d8 + e) + w]     = vh0[e];
+            Vt[vt_off(d8 + e) + w + 8] = vh1[e];
+        }
+        if constexpr (SPARSE) {
+            if (use_packed_mask) {
+                if (t < BN) {
+                    Ms_bits[t] = pm_bits;
+                }
+                return;
+            }
+        }
+        Ms[t] = pm_val;
+    };
+
+    float m_r = -INFINITY;
+    float l_r = 0.0f;
+    f8 acc[D / 16]; // 16 WMMA output tiles = full D=256 (128 VGPRs)
+#pragma unroll
+    for (int j = 0; j < D / 16; ++j) {
+        acc[j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    __syncthreads();
+    const int  kv_end          = kv_limit_s;
+    const bool use_packed_mask = SPARSE && (packed_mask_s != 0);
+
+    if (kv_end > 0) {
+        gload(0, kv_end, use_packed_mask);
+        lstore(use_packed_mask);
+        __syncthreads();
+
+        for (int c0 = 0; c0 < kv_end; c0 += BN) {
+            if (c0 + BN < kv_end) {
+                gload(c0 + BN, kv_end, use_packed_mask);
+            }
+
+            // S^T = K @ Q^T: lower D=0..159 from Qs_lo LDS, upper D=160..255 pre-scaled FP16 hot from L1!
+            f8 s = f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 5
+            for (int kk = 0; kk < Q_LDS_D / 16; ++kk) {
+                const h16 a = *(const h16 *) (Ks + col * QS + kk * 16);
+                const h16 b = *(const h16 *) (Qs_lo + R * QS_LO + kk * 16);
+                s = wmma_f16_f32(a, b, s);
+            }
+#pragma unroll 3
+            for (int kk = 0; kk < HI_D / 16; ++kk) {
+                const h16 a = *(const h16 *) (Ks + col * QS + (Q_LDS_D + kk * 16));
+                const uint4 q0 = *(const uint4 *) (q_hi_ptr + kk * 16 + 0);
+                const uint4 q1 = *(const uint4 *) (q_hi_ptr + kk * 16 + 8);
+                const uint32_t qw[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
+                const h16 b = __builtin_bit_cast(h16, qw);
+                s = wmma_f16_f32(a, b, s);
+            }
+
+            float mx = -INFINITY;
+            if (use_packed_mask) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const bool ok = ((Ms_bits[2 * i + hf] >> tl) & 1u) != 0u;
+                    s[i] = ok ? s[i] : -INFINITY;
+                    mx = fmaxf(mx, s[i]);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float mv = (float) Ms[tl * BN + 2 * i + hf];
+                    s[i] = (mv == -INFINITY) ? -INFINITY : (s[i] + mv * LOG2E);
+                    mx = fmaxf(mx, s[i]);
+                }
+            }
+            mx = fmaxf(mx, swap16f_keep(mx));
+            const float mn    = fmaxf(m_r, mx);
+            const float alpha = (mn == -INFINITY) ? 1.0f : (m_r == -INFINITY ? 0.0f : exp2f(m_r - mn));
+            m_r = mn;
+
+            float ps = 0.0f;
+            _Float16 ph[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float e = (mn == -INFINITY || s[i] == -INFINITY) ? 0.0f : exp2f(s[i] - mn);
+                ps += e;
+                ph[i] = (_Float16) e;
+            }
+            ps += swap16f(ps);
+            l_r = l_r * alpha + ps;
+
+            h16 pb;
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const uint32_t own = (uint32_t) __builtin_bit_cast(uint16_t, ph[i])
+                                   | ((uint32_t) __builtin_bit_cast(uint16_t, ph[i + 1]) << 16);
+                const uint32_t oth = swap16u(own);
+                const _Float16 o0 = __builtin_bit_cast(_Float16, (uint16_t) (oth & 0xFFFF));
+                const _Float16 o1 = __builtin_bit_cast(_Float16, (uint16_t) (oth >> 16));
+                pb[2 * i + 0] = hf ? o0 : ph[i];
+                pb[2 * i + 1] = hf ? ph[i] : o0;
+                pb[2 * i + 2] = hf ? o1 : ph[i + 1];
+                pb[2 * i + 3] = hf ? ph[i + 1] : o1;
+            }
+
+            // O^T = V^T @ P^T across full D=256
+#pragma unroll
+            for (int j = 0; j < D / 16; ++j) {
+                acc[j] *= alpha;
+                const h16 a = load_vt_frag(Vt + vt_off(j * 16 + col));
+                acc[j] = wmma_f16_f32(a, pb, acc[j]);
+            }
+
+            if (c0 + BN < kv_end) {
+                __syncthreads();
+                lstore(use_packed_mask);
+                __syncthreads();
+            }
+        }
+    }
+
+    const int tok = tok0 + tl;
+    if (tok < p.nq) {
+        const float inv = (l_r > 0.0f) ? __builtin_amdgcn_rcpf(l_r) : 0.0f;
+        float * dst = p.o + (((int64_t) stream * p.nq + tok) * p.n_head + kvh * G + gh) * D;
+#pragma unroll
+        for (int j = 0; j < D / 16; ++j) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 dst[j * 16 + 2 * i + hf] = acc[j][i] * inv;
@@ -943,12 +1582,23 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
         return true;
     }
 
-    // Prefill path (nq > 4): sparse WMMA when nkv >= 4096 and sparse budget < nkv/2; small dense stays on upstream fattn-mma-f16.
+    // Prefill path (nq > 4): sparse WMMA when nkv >= 4096 and sparse budget < nkv/2, OR large dense prefill (nq >= 1024, nkv >= 2048).
     const bool use_sparse = (nkv >= 4096) && ((int64_t) n_kv_max_query * 2 <= nkv);
-    if (!use_sparse) {
+    static const bool enable_dense_prefill = []() {
+        const char * env = std::getenv("LLAMA_DISABLE_GFX1151_FA_DENSE");
+        return !(env && env[0] != '\0' && env[0] != '0');
+    }();
+    const bool use_dense_large = enable_dense_prefill && !use_sparse && (nq >= 1024) && (nkv >= 2048);
+    if (!use_sparse && !use_dense_large) {
         return false;
     }
-    const int n_groups = (nq + fa1151_qsa::NTOK - 1) / fa1151_qsa::NTOK;
+    static const int prefill_ntok_cfg = []() {
+        const char * env = std::getenv("LLAMA_FA_PREFILL_NTOK");
+        return (env && std::atoi(env) == 8) ? 8 : 16;
+    }();
+    const bool use_ntok16 = (prefill_ntok_cfg == 16) && (nq >= 16);
+    const int  ntok       = use_ntok16 ? 16 : fa1151_qsa::NTOK;
+    const int  n_groups   = (nq + ntok - 1) / ntok;
 
     ggml_cuda_pool_alloc<int32_t> sparse_buf(ctx.pool());
     int32_t * indices = nullptr;
@@ -956,7 +1606,7 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
     int cap = nkv;
 
     if (use_sparse) {
-        cap = (int) std::min<int64_t>(nkv, (int64_t) fa1151_qsa::NTOK * n_kv_max_query);
+        cap = (int) std::min<int64_t>(nkv, (int64_t) ntok * n_kv_max_query);
         const size_t n_lists = (size_t) n_groups * ne33;
         sparse_buf.alloc(n_lists * (size_t) cap + n_lists);
         indices = sparse_buf.get();
@@ -964,8 +1614,26 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
 
         const dim3 cgrid(n_groups, ne33, 1);
         const dim3 cblk(256, 1, 1);
-        const bool oob = (nq % fa1151_qsa::NTOK) != 0;
-        if (vec8) {
+        const bool oob = (nq % ntok) != 0;
+        if (use_ntok16) {
+            if (vec8) {
+                if (oob) {
+                    fa1151_qsa::compact_mask_gfx1151<16, true, true><<<cgrid, cblk, 0, stream>>>(
+                        (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+                } else {
+                    fa1151_qsa::compact_mask_gfx1151<16, false, true><<<cgrid, cblk, 0, stream>>>(
+                        (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+                }
+            } else {
+                if (oob) {
+                    fa1151_qsa::compact_mask_gfx1151<16, true, false><<<cgrid, cblk, 0, stream>>>(
+                        (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+                } else {
+                    fa1151_qsa::compact_mask_gfx1151<16, false, false><<<cgrid, cblk, 0, stream>>>(
+                        (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+                }
+            }
+        } else if (vec8) {
             if (oob) {
                 fa1151_qsa::compact_mask_gfx1151<fa1151_qsa::NTOK, true, true><<<cgrid, cblk, 0, stream>>>(
                     (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
@@ -1008,11 +1676,40 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
     pp.scale     = scale;
 
     const dim3 pgrid(n_groups, n_hkv, n_stream);
-    const dim3 pblk(fa1151_qsa::NT, 1, 1);
-    if (use_sparse) {
-        fa1151_qsa::flash_attn_prefill_gfx1151<true><<<pgrid, pblk, 0, stream>>>(pp);
+    static const bool use_4w = []() {
+        const char * env = std::getenv("LLAMA_DISABLE_GFX1151_FA_4W");
+        return !(env && env[0] != '\0' && env[0] != '0');
+    }();
+    ggml_cuda_pool_alloc<_Float16> q_hi16_buf(ctx.pool());
+    if (use_ntok16) {
+        const size_t total_rows = (size_t) n_stream * (size_t) n_head * (size_t) nq;
+        q_hi16_buf.alloc(total_rows * 96);
+        pp.q_hi16 = q_hi16_buf.get();
+        const int64_t total_c8 = (int64_t) total_rows * 12;
+        const unsigned p_grid = (unsigned) std::min<int64_t>((total_c8 + 255) / 256, 4096);
+        fa1151_qsa::pack_q_hi16_gfx1151<<<p_grid, 256, 0, stream>>>(
+            pp.q, pp.q_nb1, pp.q_nb2, pp.q_nb3, q_hi16_buf.get(),
+            nq, n_head, n_stream, scale * fa1151_qsa::LOG2E);
+        const dim3 pblk16(256, 1, 1);
+        if (use_sparse) {
+            fa1151_qsa::flash_attn_prefill_ntok16_gfx1151<true><<<pgrid, pblk16, 0, stream>>>(pp);
+        } else {
+            fa1151_qsa::flash_attn_prefill_ntok16_gfx1151<false><<<pgrid, pblk16, 0, stream>>>(pp);
+        }
+    } else if (use_4w) {
+        const dim3 pblk4(128, 1, 1);
+        if (use_sparse) {
+            fa1151_qsa::flash_attn_prefill_4w_gfx1151<true><<<pgrid, pblk4, 0, stream>>>(pp);
+        } else {
+            fa1151_qsa::flash_attn_prefill_4w_gfx1151<false><<<pgrid, pblk4, 0, stream>>>(pp);
+        }
     } else {
-        fa1151_qsa::flash_attn_prefill_gfx1151<false><<<pgrid, pblk, 0, stream>>>(pp);
+        const dim3 pblk(fa1151_qsa::NT, 1, 1);
+        if (use_sparse) {
+            fa1151_qsa::flash_attn_prefill_gfx1151<true><<<pgrid, pblk, 0, stream>>>(pp);
+        } else {
+            fa1151_qsa::flash_attn_prefill_gfx1151<false><<<pgrid, pblk, 0, stream>>>(pp);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

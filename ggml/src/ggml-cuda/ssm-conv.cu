@@ -643,10 +643,22 @@ void ggml_cuda_op_ssm_conv_replay(
     }
 }
 
+template <typename W_T>
+static __device__ __forceinline__ float ple_load_w(const W_T * w_ptr, size_t idx) {
+    if constexpr (std::is_same_v<W_T, float>) {
+        return w_ptr[idx];
+    } else if constexpr (std::is_same_v<W_T, half>) {
+        return __half2float(w_ptr[idx]);
+    } else {
+        return __bfloat162float(w_ptr[idx]);
+    }
+}
+
+template <typename W_T>
 static __global__ void __launch_bounds__(128) ple_dilated_conv_silu_vec4_f32(
         const uint8_t * __restrict__ win_ptr, size_t win_nb1, size_t win_nb2,
         const uint8_t * __restrict__ x_ptr,   size_t x_nb1,   size_t x_nb2,
-        const float   * __restrict__ w_ptr,
+        const W_T     * __restrict__ w_ptr,
         uint8_t       * __restrict__ out_ptr, size_t out_nb1, size_t out_nb2,
         int C4, int64_t N, int kern, int dil, int hist) {
     const int c4  = (int) blockIdx.x * 128 + (int) threadIdx.x;
@@ -660,6 +672,17 @@ static __global__ void __launch_bounds__(128) ple_dilated_conv_silu_vec4_f32(
         return;
     }
     const int64_t t1 = min(N, t0 + 32);
+
+    float w0[8], w1[8], w2[8], w3[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < kern) {
+            w0[k] = ple_load_w(w_ptr, (size_t) (c + 0) * kern + k);
+            w1[k] = ple_load_w(w_ptr, (size_t) (c + 1) * kern + k);
+            w2[k] = ple_load_w(w_ptr, (size_t) (c + 2) * kern + k);
+            w3[k] = ple_load_w(w_ptr, (size_t) (c + 3) * kern + k);
+        }
+    }
 
     const uint8_t * win_s = win_ptr + (size_t) seq * win_nb2 + (size_t) c * sizeof(float);
     const uint8_t * x_s   = x_ptr   + (size_t) seq * x_nb2   + (size_t) c * sizeof(float);
@@ -676,10 +699,10 @@ static __global__ void __launch_bounds__(128) ple_dilated_conv_silu_vec4_f32(
             const float4 v = (pos >= 0)
                 ? *reinterpret_cast<const float4 *>(x_s   + (size_t) pos * x_nb1)
                 : *reinterpret_cast<const float4 *>(win_s + (size_t) (hist + pos) * win_nb1);
-            acc.x = fmaf(v.x, w_ptr[(size_t) (c + 0) * kern + k], acc.x);
-            acc.y = fmaf(v.y, w_ptr[(size_t) (c + 1) * kern + k], acc.y);
-            acc.z = fmaf(v.z, w_ptr[(size_t) (c + 2) * kern + k], acc.z);
-            acc.w = fmaf(v.w, w_ptr[(size_t) (c + 3) * kern + k], acc.w);
+            acc.x = fmaf(v.x, w0[k], acc.x);
+            acc.y = fmaf(v.y, w1[k], acc.y);
+            acc.z = fmaf(v.z, w2[k], acc.z);
+            acc.w = fmaf(v.w, w3[k], acc.w);
         }
         acc.x = ggml_cuda_op_silu_single(acc.x);
         acc.y = ggml_cuda_op_silu_single(acc.y);
@@ -739,7 +762,8 @@ bool ggml_cuda_op_ple_conv_replay_supported(
     const ggml_tensor * x   = concat_node->src[1];
     const ggml_tensor * w   = mul_mat_node->src[0];
     if (!win || !x || !w || win->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
-        w->type != GGML_TYPE_F32 || silu_node->type != GGML_TYPE_F32) {
+        (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) ||
+        silu_node->type != GGML_TYPE_F32) {
         return false;
     }
     const int64_t C    = x->ne[0];
@@ -781,12 +805,28 @@ void ggml_cuda_op_ple_conv_replay(
     cudaStream_t  stream = ctx.stream();
 
     const dim3 grid((unsigned) ((C4 + 127) / 128), (unsigned) ((N + 31) / 32), (unsigned) S);
-    ple_dilated_conv_silu_vec4_f32<<<grid, 128, 0, stream>>>(
-        (const uint8_t *) win->data,       win->nb[1],       win->nb[2],
-        (const uint8_t *) x->data,         x->nb[1],         x->nb[2],
-        (const float   *) w->data,
-        (uint8_t       *) silu_node->data, silu_node->nb[1], silu_node->nb[2],
-        C4, N, kern, dil, hist);
+    if (w->type == GGML_TYPE_F16) {
+        ple_dilated_conv_silu_vec4_f32<half><<<grid, 128, 0, stream>>>(
+            (const uint8_t *) win->data,       win->nb[1],       win->nb[2],
+            (const uint8_t *) x->data,         x->nb[1],         x->nb[2],
+            (const half    *) w->data,
+            (uint8_t       *) silu_node->data, silu_node->nb[1], silu_node->nb[2],
+            C4, N, kern, dil, hist);
+    } else if (w->type == GGML_TYPE_BF16) {
+        ple_dilated_conv_silu_vec4_f32<nv_bfloat16><<<grid, 128, 0, stream>>>(
+            (const uint8_t     *) win->data,       win->nb[1],       win->nb[2],
+            (const uint8_t     *) x->data,         x->nb[1],         x->nb[2],
+            (const nv_bfloat16 *) w->data,
+            (uint8_t           *) silu_node->data, silu_node->nb[1], silu_node->nb[2],
+            C4, N, kern, dil, hist);
+    } else {
+        ple_dilated_conv_silu_vec4_f32<float><<<grid, 128, 0, stream>>>(
+            (const uint8_t *) win->data,       win->nb[1],       win->nb[2],
+            (const uint8_t *) x->data,         x->nb[1],         x->nb[2],
+            (const float   *) w->data,
+            (uint8_t       *) silu_node->data, silu_node->nb[1], silu_node->nb[2],
+            C4, N, kern, dil, hist);
+    }
 
     const dim3 hist_grid((unsigned) ((C4 + 127) / 128), (unsigned) n_dst, (unsigned) S);
     replay_conv_update_hist_vec4_f32<<<hist_grid, 128, 0, stream>>>(
