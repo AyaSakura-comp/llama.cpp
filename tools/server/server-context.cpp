@@ -3323,6 +3323,9 @@ private:
                                 trie_kv->on_evict_saved(slot->id, ev_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
                             }
                         }
+                        if (!task.is_stateless()) {
+                            trie_kv->on_slot_reset_external(slot->id);
+                        }
                     }
 
                     // the task is not deferred past this point
@@ -6312,7 +6315,7 @@ void server_routes::init_routes() {
             params.n_predict,
             meta->slot_n_ctx,
             params.spm_infill,
-            tokenized_prompts[0].get_tokens() // TODO: this could maybe be multimodal.
+            tokenized_prompts[0].get_text_tokens() // TODO: this could maybe be multimodal.
         );
 
         std::vector<raw_buffer> files; // dummy
