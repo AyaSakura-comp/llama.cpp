@@ -440,10 +440,11 @@ struct server_slot {
     int32_t n_gen_last = 0;
 
     // Strata-style KV Trie state for the active task on this slot
-    server_trie_kv_plan trie_plan;
-    size_t              trie_next_cut_idx = 0;
-    double              trie_restore_ms   = 0.0;
-    double              trie_evict_ms     = 0.0;
+    server_trie_kv_plan                  trie_plan;
+    size_t                               trie_next_cut_idx = 0;
+    std::vector<server_trie_kv_node_cut> trie_saved_cuts;
+    double                               trie_restore_ms   = 0.0;
+    double                               trie_evict_ms     = 0.0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -494,6 +495,7 @@ struct server_slot {
 
         trie_plan         = {};
         trie_next_cut_idx = 0;
+        trie_saved_cuts.clear();
         trie_restore_ms   = 0.0;
         trie_evict_ms     = 0.0;
     }
@@ -1603,17 +1605,21 @@ private:
                     metrics_on_prediction(slot);
                 }
                 if (trie_kv && slot.task) {
-                    if (slot.trie_plan.applied && !slot.prompt.tokens.has_media()) {
+                    if (slot.trie_plan.applied) {
+                        const bool is_media = slot.trie_plan.has_media || slot.prompt.tokens.has_media();
+                        static const std::vector<llama_token> empty_tokens;
                         trie_kv->on_task_finished(
                             slot.id,
-                            slot.trie_plan.owner_file,
-                            slot.prompt.tokens.get_tokens(),
+                            is_media ? std::string{} : slot.trie_plan.owner_file,
+                            is_media ? empty_tokens : slot.prompt.tokens.get_tokens(),
                             slot.trie_plan,
+                            slot.trie_saved_cuts,
                             slot.stats.n_prompt_cached,
                             slot.stats.n_prompt_processed,
                             slot.stats.t_prompt_ms(),
                             slot.trie_restore_ms,
-                            slot.trie_evict_ms);
+                            slot.trie_evict_ms,
+                            is_media);
                     } else if (!slot.task->is_stateless()) {
                         trie_kv->on_slot_reset_external(slot.id);
                     }
@@ -3164,27 +3170,51 @@ private:
         return true;
     }
 
+    void materialize_trie_cuts(server_slot & slot) {
+        if (!trie_kv || !slot.trie_plan.applied) {
+            return;
+        }
+        while (slot.trie_next_cut_idx < slot.trie_plan.node_cuts.size() &&
+               slot.prompt.n_tokens() >= slot.trie_plan.node_cuts[slot.trie_next_cut_idx].at) {
+            const auto & cut = slot.trie_plan.node_cuts[slot.trie_next_cut_idx];
+            if (slot.prompt.n_tokens() == cut.at && !slot.prompt.tokens.has_media()) {
+                llama_synchronize(ctx_tgt);
+                if (ctx_dft) {
+                    llama_synchronize(ctx_dft);
+                }
+                size_t nb = 0;
+                double save_ms = 0.0;
+                if (save_slot_file_internal(slot, trie_kv->filepath_of(cut.filename), nb, save_ms)) {
+                    trie_kv->on_node_saved(cut, save_ms);
+                    slot.trie_saved_cuts.push_back(cut);
+                } else {
+                    SLT_WRN(slot, "trie-kv: failed to materialize %s node %s at %d\n",
+                            cut.kind.c_str(), cut.filename.c_str(), cut.at);
+                }
+            }
+            slot.trie_next_cut_idx++;
+        }
+    }
+
     int32_t compute_slot_live_reuse(const server_slot & slot, const server_tokens & input_tokens) const {
-        if (slot.is_processing() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_media() || input_tokens.empty() || input_tokens.has_media()) {
+        if (slot.is_processing() || slot.prompt.tokens.empty() || input_tokens.empty()) {
             return 0;
         }
         int32_t n_past = (int32_t) slot.prompt.tokens.get_common_prefix(input_tokens);
         if (n_past <= 0) {
             return 0;
         }
-        const bool has_new = (n_past < (int32_t) input_tokens.size());
-        if (!has_new) {
-            n_past -= 1;
-            if (n_past <= 0) {
-                return 0;
-            }
-        }
         const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
         if (pos_min < 0) {
             return 0;
         }
-        const auto reuse = slot.prompt.get_reuse(n_past, true, n_swa_reuse, pos_min);
-        return reuse.n_past;
+        const bool has_new = (n_past < (int32_t) input_tokens.size());
+        const auto reuse = slot.prompt.get_reuse(n_past, has_new, n_swa_reuse, pos_min);
+        int32_t n_res = reuse.n_past;
+        if (n_res == (int32_t) input_tokens.size() && n_res > 0) {
+            n_res -= 1;
+        }
+        return n_res;
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3228,7 +3258,6 @@ private:
                                           !task.is_parent() &&
                                           !task.is_stateless() &&
                                           task.params.cache_prompt &&
-                                          !task.tokens.has_media() &&
                                           !task.tokens.empty() &&
                                           lora_get_enabled_ids(task_loras).empty();
 
@@ -3246,7 +3275,21 @@ private:
                                 s.t_last_used,
                             });
                         }
-                        tplan = trie_kv->plan(task.tokens.get_tokens(), task.params.trie_keep, task.id_slot, sstates);
+                        const bool task_has_media = task.tokens.has_media();
+                        if (!task_has_media) {
+                            tplan = trie_kv->plan(task.tokens.get_tokens(), task.params.trie_keep, task.id_slot, sstates, false);
+                        } else {
+                            std::vector<llama_token> text_prefix;
+                            text_prefix.reserve(task.tokens.size());
+                            for (size_t i = 0; i < task.tokens.size(); ++i) {
+                                const llama_token tok = task.tokens[i];
+                                if (tok == LLAMA_TOKEN_NULL) {
+                                    break;
+                                }
+                                text_prefix.push_back(tok);
+                            }
+                            tplan = trie_kv->plan(text_prefix, task.params.trie_keep, task.id_slot, sstates, true);
+                        }
                         plan.id_slot      = tplan.id_slot;
                         plan.update_cache = false;
                     } else {
@@ -3346,6 +3389,7 @@ private:
                     if (use_trie && tplan.applied) {
                         slot->trie_plan         = std::move(tplan);
                         slot->trie_next_cut_idx = 0;
+                        slot->trie_saved_cuts.clear();
                         slot->trie_restore_ms   = trie_restore_ms;
                         slot->trie_evict_ms     = trie_evict_ms;
                     }
@@ -3956,6 +4000,16 @@ private:
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+        }
+
+        // Materialize any Trie KV node cuts whose boundary was just decoded before returning
+        // to the task queue (so a pending cancel cannot discard a newly computed golden base).
+        if (trie_kv) {
+            for (auto & slot : slots) {
+                if (slot.is_processing() && slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    materialize_trie_cuts(slot);
+                }
             }
         }
     }
@@ -4626,23 +4680,8 @@ private:
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
-                    // Materialize any in-flight Strata KV Trie golden/branch node whose exact boundary `at` was just reached
-                    while (trie_kv && slot.trie_plan.applied &&
-                           slot.trie_next_cut_idx < slot.trie_plan.node_cuts.size() &&
-                           slot.prompt.n_tokens() >= slot.trie_plan.node_cuts[slot.trie_next_cut_idx].at) {
-                        const auto & cut = slot.trie_plan.node_cuts[slot.trie_next_cut_idx];
-                        if (slot.prompt.n_tokens() == cut.at) {
-                            size_t nb = 0;
-                            double save_ms = 0.0;
-                            if (save_slot_file_internal(slot, trie_kv->filepath_of(cut.filename), nb, save_ms)) {
-                                trie_kv->on_node_saved(cut, save_ms);
-                            } else {
-                                SLT_WRN(slot, "trie-kv: failed to materialize %s node %s at %d\n",
-                                        cut.kind.c_str(), cut.filename.c_str(), cut.at);
-                            }
-                        }
-                        slot.trie_next_cut_idx++;
-                    }
+                    // Materialize any Trie KV node cut already reached before decoding the next batch
+                    materialize_trie_cuts(slot);
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -4748,6 +4787,18 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    auto is_trie_extra_ckpt = [&](int32_t pos) {
+                        if (!trie_kv || !slot.trie_plan.applied) {
+                            return false;
+                        }
+                        for (int32_t cp : slot.trie_plan.extra_checkpoints) {
+                            if (cp == pos) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4792,6 +4843,11 @@ private:
                             break;
                         }
 
+                        // Stop prompt batch at extra Trie KV checkpoints (system boundaries, periodic checkpoints, trailing effort turn)
+                        if (do_checkpoint && is_trie_extra_ckpt(slot.prompt.n_tokens())) {
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4833,6 +4889,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_trie_ckpt = is_trie_extra_ckpt(n_tokens_start);
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4854,8 +4911,8 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // message, a Trie KV checkpoint, or we are near the end of the prompt
+                        if (!is_user_start && !is_trie_ckpt && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -4872,10 +4929,20 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // avoid duplicating an existing Trie KV checkpoint at the exact same token position
+                    if (do_checkpoint && is_trie_ckpt) {
+                        for (const auto & ckpt : slot.prompt.checkpoints) {
+                            if (ckpt->n_tokens == n_tokens_start) {
+                                do_checkpoint = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // no need to create checkpoints that are too close together, unless it's the last user message or a Trie KV checkpoint
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || is_trie_ckpt || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 

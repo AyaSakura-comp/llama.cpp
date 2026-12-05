@@ -57,12 +57,14 @@ struct server_trie_kv_plan {
     std::string restore_file;        // non-empty: restore this file into chosen slot
     std::string owner_file;          // leaf filename assigned to this conversation
     bool        keep          = true;
+    bool        has_media     = false;
     int32_t     r_live        = 0;
     int32_t     r_disk        = 0;
     int32_t     common        = 0;
     int32_t     branch_cut    = -1;
     double      trie_ms       = 0.0;
     std::vector<server_trie_kv_node_cut> node_cuts;
+    std::vector<int32_t>                 extra_checkpoints;
 };
 
 // Radix tree over token IDs (exact port of Strata's Trie)
@@ -131,12 +133,14 @@ public:
     // Mark a file as invalid/corrupt so it is not offered again
     void mark_bad(const std::string & filename);
 
-    // Plan slot assignment, save-before-evict, restore, and in-flight golden/branch node cuts
+    // Plan slot assignment, save-before-evict, restore, and in-flight golden/branch node cuts.
+    // For multimodal tasks (has_media = true), `ids` is the pure-text prefix before the first media chunk.
     server_trie_kv_plan plan(
         const std::vector<llama_token> &              ids,
         bool                                          keep,
         int32_t                                       requested_id_slot,
-        const std::vector<server_trie_kv_slot_state> & slot_states);
+        const std::vector<server_trie_kv_slot_state> & slot_states,
+        bool                                          has_media = false);
 
     // Notify after evict-save completed
     void on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms);
@@ -149,15 +153,17 @@ public:
 
     // Notify when a slot finishes a task and becomes idle
     void on_task_finished(
-        int32_t                          id_slot,
-        const std::string &              owner_file,
-        const std::vector<llama_token> & slot_tokens,
-        const server_trie_kv_plan &      plan,
-        int32_t                          engine_reused,
-        int32_t                          engine_read,
-        double                           engine_read_ms,
-        double                           restore_ms,
-        double                           evict_save_ms);
+        int32_t                                      id_slot,
+        const std::string &                          owner_file,
+        const std::vector<llama_token> &             slot_tokens,
+        const server_trie_kv_plan &                  plan,
+        const std::vector<server_trie_kv_node_cut> & saved_cuts,
+        int32_t                                      engine_reused,
+        int32_t                                      engine_read,
+        double                                       engine_read_ms,
+        double                                       restore_ms,
+        double                                       evict_save_ms,
+        bool                                         has_media = false);
 
     // Notify if a slot's KV was externally cleared or overwritten (e.g. /slots/:id?action=erase or restore)
     void on_slot_reset_external(int32_t id_slot);
@@ -182,7 +188,13 @@ public:
         const std::vector<llama_token> & ids,
         int32_t                          start,
         int32_t                          r_node,
-        int32_t                          branch) const;
+        int32_t                          branch,
+        bool                             has_media = false) const;
+    std::vector<int32_t> compute_extra_checkpoints(
+        const std::vector<llama_token> & ids,
+        int32_t                          start,
+        bool                             has_media = false,
+        int32_t                          ckpt_step = 8192) const;
 
     // Append TRKV resume-points footer to a saved .bin slot file
     static bool write_points_footer(const std::string & filepath, const std::vector<int32_t> & points);
