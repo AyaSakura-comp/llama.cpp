@@ -1202,6 +1202,8 @@ private:
     int64_t idle_save_wait_ms  = 0;
     // part of a file from a stopped idle save, removed at the next idle time
     mutable std::string idle_save_tmp;
+    // time of the parts of the last slot file save: llama state, checkpoints, draft state, footer and rename
+    mutable double save_part_ms[4] = { 0.0, 0.0, 0.0, 0.0 };
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -2195,8 +2197,8 @@ private:
         // a request came or the save failed: wait longer before the next try
         idle_save_wait_ms = std::min<int64_t>(std::max<int64_t>(2 * idle_save_wait_ms, idle_save_ms), 30000);
         t_idle_save_next  = ggml_time_ms() + idle_save_wait_ms;
-        SLT_INF(*slot, "trie-kv: stopped the idle save of %s after %.1f ms, next try in %lld ms\n",
-                file.c_str(), (ggml_time_us() - t_start) / 1000.0, (long long) idle_save_wait_ms);
+        SLT_INF(*slot, "trie-kv: stopped the idle save of %s after %.1f ms (state %.1f ms, checkpoints %.1f ms, draft %.1f ms), next try in %lld ms\n",
+                file.c_str(), (ggml_time_us() - t_start) / 1000.0, save_part_ms[0], save_part_ms[1], save_part_ms[2], (long long) idle_save_wait_ms);
     }
 
     // the slots are about to go away: the next start resumes their conversations from disk
@@ -3142,7 +3144,9 @@ private:
     }
 
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, const slot_ckpt_list & checkpoints, size_t & n_written) const {
+    // is_stopped: asked before each checkpoint, the appendix is incomplete when it returns true
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, const slot_ckpt_list & checkpoints, size_t & n_written,
+                               const std::function<bool()> & is_stopped = nullptr) const {
         n_written = 0;
         if (checkpoints.empty()) {
             return true;
@@ -3159,6 +3163,9 @@ private:
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : checkpoints) {
+            if (is_stopped && is_stopped()) {
+                return false;
+            }
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -3243,7 +3250,8 @@ private:
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
     // returns false if the draft state could not be written completely
-    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    // is_stopped: asked before the write, the file has no draft state when it returns true
+    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written, const std::function<bool()> & is_stopped = nullptr) const {
         n_written = 0;
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
@@ -3254,6 +3262,9 @@ private:
         common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
             return true;
+        }
+        if (is_stopped && is_stopped()) {
+            return false;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
@@ -3346,6 +3357,14 @@ private:
             return false;
         };
 
+        int64_t t_part = t_start;
+        auto end_part = [&](int i_part) {
+            const int64_t t_now = ggml_time_us();
+            save_part_ms[i_part] = (t_now - t_part) / 1000.0;
+            t_part = t_now;
+        };
+        save_part_ms[0] = save_part_ms[1] = save_part_ms[2] = save_part_ms[3] = 0.0;
+
         if (can_abort) {
             llama_state_set_abort_callback(ctx_tgt, idle_save_abort, abort_data);
         }
@@ -3355,6 +3374,7 @@ private:
         if (can_abort) {
             llama_state_set_abort_callback(ctx_tgt, nullptr, nullptr);
         }
+        end_part(0);
         if (nwrite == 0) {
             if (!is_stopped()) {
                 std::error_code ec;
@@ -3362,25 +3382,30 @@ private:
             }
             return false;
         }
-        if (is_stopped()) {
-            return false;
-        }
         const slot_ckpt_list checkpoints = is_leaf
             ? leaf_checkpoints(slot)
             : slot_ckpt_list(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end());
         size_t nwrite_ckpt = 0;
-        if (!save_slot_checkpoints(tmp_path, slot, checkpoints, nwrite_ckpt)) {
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-        if (is_stopped()) {
+        const bool ok_ckpt = save_slot_checkpoints(tmp_path, slot, checkpoints, nwrite_ckpt, is_stopped);
+        end_part(1);
+        if (!ok_ckpt) {
+            if (idle_save_tmp != tmp_path) {
+                std::error_code ec;
+                std::filesystem::remove(tmp_path, ec);
+            }
             return false;
         }
         size_t nwrite_dft = 0;
-        if (!save_slot_draft(tmp_path, slot, nwrite_dft)) {
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
+        const bool ok_dft = save_slot_draft(tmp_path, slot, nwrite_dft, is_stopped);
+        end_part(2);
+        if (!ok_dft) {
+            if (idle_save_tmp != tmp_path) {
+                std::error_code ec;
+                std::filesystem::remove(tmp_path, ec);
+            }
+            return false;
+        }
+        if (is_stopped()) {
             return false;
         }
 
@@ -3403,8 +3428,14 @@ private:
             return false;
         }
 
+        end_part(3);
         n_bytes_out = nwrite + nwrite_ckpt + nwrite_dft + sizeof(uint32_t) * (2 + pts.size());
         ms_out      = (ggml_time_us() - t_start) / 1000.0;
+        // a slow save makes all slots wait: tell which part was slow
+        if (ms_out >= 250.0 || can_abort) {
+            SLT_INF(slot, "saved '%s' in %.1f ms: state %.1f ms, checkpoints %.1f ms, draft %.1f ms, end %.1f ms\n",
+                    filepath.c_str(), ms_out, save_part_ms[0], save_part_ms[1], save_part_ms[2], save_part_ms[3]);
+        }
         return true;
     }
 
