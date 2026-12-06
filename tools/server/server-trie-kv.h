@@ -47,6 +47,9 @@ struct server_trie_kv_slot_state {
     int32_t     n_tokens      = 0;   // current slot.prompt.n_tokens()
     int32_t     r_live        = 0;   // exact reusable prefix length for incoming prompt via slot.prompt.get_reuse()
     int64_t     t_last_used   = 0;
+    int32_t     n_common      = 0;   // tokens shared with the incoming prompt: the cached prompt of an idle slot, the prompt of the task of a processing slot
+    int32_t     task_end      = -1;  // processing slot: last turn boundary of the prompt of its task
+    int32_t     task_cut      = -1;  // processing slot: next node cut that its task did not save yet
 };
 
 struct server_trie_kv_plan {
@@ -163,13 +166,17 @@ public:
         double                                       engine_read_ms,
         double                                       restore_ms,
         double                                       evict_save_ms,
-        bool                                         has_media = false);
+        bool                                         has_media = false,
+        const json &                                 extra     = json::object());
 
     // Notify if a slot's KV was externally cleared or overwritten (e.g. /slots/:id?action=erase or restore)
     void on_slot_reset_external(int32_t id_slot);
 
     // Return dirty leaf filename that must be saved before a non-trie task overwrites `id_slot` (or "")
     std::string pending_evict_file(int32_t id_slot) const;
+
+    // Return the number of tokens of a file of the index (or 0)
+    int32_t n_tokens_of(const std::string & filename) const;
 
     // Enforce disk quota (evicting LRU leaves before active nodes; never evicts `keep_set`)
     std::vector<std::string> enforce_quota(const std::unordered_set<std::string> & keep_set, bool dry_run = false);
@@ -230,6 +237,7 @@ private:
     uint64_t stat_restores      = 0;
     uint64_t stat_evict_saves   = 0;
     uint64_t stat_nodes_created = 0;
+    uint64_t stat_forks         = 0;
 
     void touch(const std::string & name);
     void load_state();

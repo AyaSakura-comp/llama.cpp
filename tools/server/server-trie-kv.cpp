@@ -823,7 +823,17 @@ std::vector<std::string> server_trie_kv::enforce_quota(
     for (const auto & kv : files) {
         order.push_back(kv.first);
     }
+    // a node is shared by many conversations and costs a long read to make again: one in recent use goes after all leaves
+    const double t_recent = now_unix_sec() - 24.0 * 3600.0;
+    auto is_recent_node = [&](const std::string & name) {
+        return files.at(name).is_node && last.at(name) >= t_recent;
+    };
     std::sort(order.begin(), order.end(), [&](const std::string & a, const std::string & b) {
+        const bool ra = is_recent_node(a);
+        const bool rb = is_recent_node(b);
+        if (ra != rb) {
+            return !ra && rb;
+        }
         const double la = last.at(a);
         const double lb = last.at(b);
         if (la != lb) {
@@ -938,66 +948,82 @@ server_trie_kv_plan server_trie_kv::plan(
     (void) n_common;
     const int32_t cut = branch_point(ids, paths);
 
-    // 3. Pick best idle slot (comparing live VRAM reuse vs disk Trie match)
-    const server_trie_kv_slot_state * best_live_slot  = nullptr;
-    const server_trie_kv_slot_state * best_clean_slot = nullptr;
+    // 3. Pick the slot
+    //    a slot that already holds this conversation is used in place
+    //    any other request gets a spare slot and takes its prefix from VRAM or from disk, so the other conversations stay live
+    auto is_dirty = [&](int32_t id) {
+        const auto & h = holders[id];
+        return h.dirty && !h.owner.empty() && unkept.find(h.owner) == unkept.end();
+    };
+    // lower is cheaper to overwrite: empty, then saved or scratch, then a live conversation
+    auto spare_rank = [&](const server_trie_kv_slot_state & st) {
+        return st.n_tokens == 0 ? 0 : (is_dirty(st.id) ? 2 : 1);
+    };
+
+    const server_trie_kv_slot_state * cont  = nullptr; // holds this conversation
+    const server_trie_kv_slot_state * src   = nullptr; // longest reusable prefix in VRAM
+    const server_trie_kv_slot_state * spare = nullptr; // cheapest slot to overwrite
+    bool    busy_cont = false;
+    int32_t busy_cut  = 0;
 
     for (const auto & st : slot_states) {
         if (st.is_processing) {
+            if (target_req_slot < 0) {
+                if (st.task_end > 0 && st.n_common >= st.task_end) {
+                    busy_cont = true;
+                }
+                if (st.task_cut > 0 && st.n_common >= st.task_cut) {
+                    busy_cut = std::max(busy_cut, st.task_cut);
+                }
+            }
             continue;
         }
         if (target_req_slot >= 0 && st.id != target_req_slot) {
             continue;
         }
-        if (best_live_slot == nullptr || st.r_live > best_live_slot->r_live ||
-            (st.r_live == best_live_slot->r_live && st.t_last_used < best_live_slot->t_last_used)) {
-            best_live_slot = &st;
+        const auto & h = holders[st.id];
+        if (st.r_live > 0 && h.end_pos > 0 && st.n_common >= h.end_pos &&
+            (cont == nullptr || st.r_live > cont->r_live ||
+             (st.r_live == cont->r_live && st.t_last_used > cont->t_last_used))) {
+            cont = &st;
         }
-        const bool slot_dirty = st.id < (int32_t) holders.size() &&
-                                holders[st.id].dirty && !holders[st.id].owner.empty() &&
-                                unkept.find(holders[st.id].owner) == unkept.end();
-        if (best_clean_slot == nullptr) {
-            best_clean_slot = &st;
-        } else {
-            const bool best_dirty = best_clean_slot->id < (int32_t) holders.size() &&
-                                    holders[best_clean_slot->id].dirty && !holders[best_clean_slot->id].owner.empty() &&
-                                    unkept.find(holders[best_clean_slot->id].owner) == unkept.end();
-            if (slot_dirty != best_dirty) {
-                if (!slot_dirty) {
-                    best_clean_slot = &st;
-                }
-            } else if ((st.n_tokens == 0) != (best_clean_slot->n_tokens == 0)) {
-                if (st.n_tokens == 0) {
-                    best_clean_slot = &st;
-                }
-            } else if (st.t_last_used < best_clean_slot->t_last_used) {
-                best_clean_slot = &st;
-            }
+        if (src == nullptr || st.r_live > src->r_live ||
+            (st.r_live == src->r_live && st.t_last_used < src->t_last_used)) {
+            src = &st;
+        }
+        if (spare == nullptr || spare_rank(st) < spare_rank(*spare) ||
+            (spare_rank(st) == spare_rank(*spare) && st.t_last_used < spare->t_last_used)) {
+            spare = &st;
         }
     }
 
-    if (best_live_slot == nullptr) {
+    if (src == nullptr) {
         return out;
     }
 
-    const int32_t max_r_live = best_live_slot->r_live;
-    const bool    do_restore = (!best_file.empty() && r_disk >= max_r_live + min_gain);
+    if (cont == nullptr) {
+        // the conversation is live in a slot that is still working, or that slot is about to save the node this prompt starts from
+        if (busy_cont || busy_cut >= std::max(r_disk, src->r_live) + min_gain) {
+            return out; // caller will defer
+        }
+    }
 
     const server_trie_kv_slot_state * chosen = nullptr;
-    if (do_restore || max_r_live == 0) {
-        chosen = best_clean_slot ? best_clean_slot : best_live_slot;
+    int32_t max_r_live = 0;
+    if (cont != nullptr) {
+        chosen     = cont;
+        max_r_live = cont->r_live;
     } else {
-        // Multi-slot optimization: if best_live_slot holds a dirty leaf that this request forks BEFORE end_pos,
-        // and there is a clean empty slot AND best_live_slot's exact length == max_r_live, copy in VRAM!
-        const auto & h_live = holders[best_live_slot->id];
-        if (target_req_slot < 0 && best_clean_slot && best_clean_slot->id != best_live_slot->id &&
-            best_clean_slot->n_tokens == 0 && h_live.dirty && !h_live.owner.empty() &&
-            max_r_live < h_live.end_pos && max_r_live == best_live_slot->n_tokens) {
-            chosen = best_clean_slot;
-            out.id_copy_slot = best_live_slot->id;
-        } else {
-            chosen = best_live_slot;
-        }
+        chosen     = spare;
+        max_r_live = std::max(src->r_live, spare->r_live);
+    }
+
+    const bool do_restore = (!best_file.empty() && r_disk >= max_r_live + min_gain);
+    const bool continuing = (cont != nullptr && !do_restore);
+
+    if (cont == nullptr && !do_restore && src->r_live > spare->r_live) {
+        out.id_copy_slot = src->id;
+        ++stat_forks;
     }
 
     out.applied    = true;
@@ -1012,7 +1038,7 @@ server_trie_kv_plan server_trie_kv::plan(
 
     // Drop scratch unkept conversation if we are not continuing it
     if (!h_chosen.owner.empty() && unkept.find(h_chosen.owner) != unkept.end() &&
-        !(out.r_live > 0 && out.r_live >= h_chosen.end_pos)) {
+        !continuing && !(out.id_copy_slot < 0 && out.r_live > 0 && out.r_live >= h_chosen.end_pos)) {
         const std::string old_unkept = h_chosen.owner;
         unkept.erase(old_unkept);
         h_chosen.owner.clear();
@@ -1042,6 +1068,16 @@ server_trie_kv_plan server_trie_kv::plan(
     out.node_cuts         = compute_node_cuts(ids, start, r_node, cut, has_media);
     out.extra_checkpoints = compute_extra_checkpoints(ids, start, has_media);
 
+    // a leaf that another slot keeps live belongs to that slot
+    auto is_held = [&](const std::string & name, int32_t id_skip) {
+        for (int32_t i = 0; i < (int32_t) holders.size(); ++i) {
+            if (i != id_skip && holders[i].owner == name) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     // 5. Assign leaf owner filename (reuse existing leaf if continuing past its end_pos
     //    or strictly extending an incomplete prefill; media slots cannot own disk leaves)
     std::string owner;
@@ -1049,11 +1085,12 @@ server_trie_kv_plan server_trie_kv::plan(
         owner.clear();
     } else if (out.node_cuts.empty() && !best_file.empty() && files.find(best_file) != files.end() &&
                !files[best_file].is_node && r_disk >= ends[best_file] &&
-               (do_restore || out.r_live >= ends[best_file])) {
+               (do_restore || out.r_live >= ends[best_file] || !is_held(best_file, chosen->id))) {
+        // the prompt has all of this leaf: it is the same conversation, also when it is read again from a shallower state
         owner = best_file;
     } else if (!do_restore && out.id_copy_slot < 0 && out.r_live > 0 &&
                !h_chosen.owner.empty() && h_chosen.owner.find("_leaf_") != std::string::npos &&
-               ((out.node_cuts.empty() && out.r_live >= h_chosen.end_pos) ||
+               ((out.node_cuts.empty() && (continuing || out.r_live >= h_chosen.end_pos)) ||
                 (!h_chosen.tokens.empty() && out.r_live >= (int32_t) h_chosen.tokens.size()))) {
         owner = h_chosen.owner;
     } else {
@@ -1127,7 +1164,8 @@ void server_trie_kv::on_task_finished(
         double                                       engine_read_ms,
         double                                       restore_ms,
         double                                       evict_save_ms,
-        bool                                         has_media) {
+        bool                                         has_media,
+        const json &                                 extra) {
     if (id_slot >= 0 && id_slot < (int32_t) holders.size()) {
         auto & h = holders[id_slot];
         if (has_media || owner_file.empty()) {
@@ -1188,6 +1226,7 @@ void server_trie_kv::on_task_finished(
     } else if (plan.id_copy_slot >= 0) {
         rec["action"]      = "vram_fork";
         rec["copy_slot"]   = plan.id_copy_slot;
+        rec["fork_ms"]     = restore_ms;
     } else if (plan.r_live > 0) {
         rec["action"]      = "live_hit";
     } else {
@@ -1207,6 +1246,11 @@ void server_trie_kv::on_task_finished(
     if (!dropped.empty()) {
         rec["dropped"] = dropped;
     }
+    if (extra.is_object()) {
+        for (const auto & [key, val] : extra.items()) {
+            rec[key] = val;
+        }
+    }
     log_decision(rec);
 }
 
@@ -1214,6 +1258,11 @@ void server_trie_kv::on_slot_reset_external(int32_t id_slot) {
     if (id_slot >= 0 && id_slot < (int32_t) holders.size()) {
         holders[id_slot] = holder_state{};
     }
+}
+
+int32_t server_trie_kv::n_tokens_of(const std::string & filename) const {
+    const auto it = files.find(filename);
+    return it == files.end() ? 0 : (int32_t) it->second.ids.size();
 }
 
 std::string server_trie_kv::pending_evict_file(int32_t id_slot) const {
@@ -1350,6 +1399,7 @@ json server_trie_kv::to_json(const llama_vocab * vocab) const {
         { "restores",      stat_restores },
         { "evict_saves",   stat_evict_saves },
         { "nodes_created", stat_nodes_created },
+        { "forks",         stat_forks },
         { "min_gain",      min_gain },
         { "split_min",     split_min },
         { "root_min",      root_min },
