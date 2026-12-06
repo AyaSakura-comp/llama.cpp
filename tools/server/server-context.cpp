@@ -453,6 +453,8 @@ struct server_slot {
     int32_t                              trie_golden_pos   = -1;
     // n_tokens of the context checkpoint that the active task restored the state from, -1 if none
     int64_t                              n_ckpt_restored   = -1;
+    // the active task makes its last checkpoint after the prompt, when the first token is out
+    bool                                 ckpt_prompt_end   = false;
     // timing of the active task for the Trie KV log
     int64_t                              trie_t_created    = 0;
     int64_t                              trie_t_launched   = 0;
@@ -515,6 +517,7 @@ struct server_slot {
         trie_task_end     = -1;
         trie_golden_pos   = -1;
         n_ckpt_restored   = -1;
+        ckpt_prompt_end   = false;
         trie_t_created    = 0;
         trie_t_launched   = 0;
         trie_n_batches    = 0;
@@ -1187,6 +1190,11 @@ private:
 
     // a Trie KV checkpoint this close to the end of the prompt is the one at the trailing control turn
     static constexpr int32_t n_tail_ckpt_max = 64;
+
+    // make the checkpoint for the next request after the prompt, not 4 tokens before its end - env: LLAMA_SERVER_CKPT_PROMPT_END
+    bool    ckpt_at_prompt_end = true;
+    // no checkpoint at the last user message when there is one at most this many tokens before it - env: LLAMA_SERVER_CKPT_USER_NEAR
+    int32_t n_user_ckpt_near   = 256;
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -1694,6 +1702,15 @@ private:
             }
             if (params_base.n_parallel > 1) {
                 SRV_INF("prompt slice = %d tokens, decode share = %.2f\n", n_prompt_slice, decode_share);
+            }
+
+            const char * env_ckpt_end  = getenv("LLAMA_SERVER_CKPT_PROMPT_END");
+            const char * env_user_near = getenv("LLAMA_SERVER_CKPT_USER_NEAR");
+            if (env_ckpt_end) {
+                ckpt_at_prompt_end = atoi(env_ckpt_end) != 0;
+            }
+            if (env_user_near) {
+                n_user_ckpt_near = std::max(0, atoi(env_user_near));
             }
         }
 
@@ -5028,6 +5045,11 @@ private:
                         }
                     }
 
+                    // the prompt ends with the generation prompt and the next request has all of it
+                    // so the checkpoint after the last prompt token is where the next request resumes from, and it needs no batch of its own
+                    slot.ckpt_prompt_end = do_checkpoint && ckpt_at_prompt_end && trie_kv && slot.trie_plan.applied &&
+                        !slot.trie_plan.has_media && !has_tail_ckpt && !slot.task->is_parent() && !slot.task->is_child();
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill) {
                         // get next token to process
@@ -5082,7 +5104,10 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // a checkpoint a few tokens before the last user message does its job
+                            const bool is_near = !checkpoints.empty() && pos <= checkpoints.back()->n_tokens + n_user_ckpt_near;
+
+                            if ((pos == last_user_pos && !is_near) || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -5097,7 +5122,7 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
-                                if (offset == 4 && has_tail_ckpt) {
+                                if (offset == 4 && (has_tail_ckpt || slot.ckpt_prompt_end)) {
                                     continue;
                                 }
                                 const int n_last = std::min(n_batch, offset);
@@ -5504,7 +5529,20 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
-            if (!process_token(result, slot)) {
+            const bool has_next = process_token(result, slot);
+
+            // the first token is out and the memory still holds the prompt only
+            if (slot.ckpt_prompt_end && slot.stats.n_gen == 1) {
+                slot.ckpt_prompt_end = false;
+
+                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                if (pos_min >= 0) {
+                    create_checkpoint(slot, 0, pos_min, pos_max);
+                }
+            }
+
+            if (!has_next) {
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
