@@ -603,9 +603,16 @@ struct llama_file::impl {
             return;
         }
         errno = 0;
-        size_t ret = std::fwrite(ptr, len, 1, fp);
-        if (ret != 1) {
-            throw std::runtime_error(format("write error: %s", strerror(errno)));
+        // write in small pieces: for a large write, the page cache asks for 2 MiB blocks of memory
+        // when there are none, the kernel compacts the memory in the write call, and the pages that it moves stop the GPU queues of their owner
+        const size_t n_piece_max = 32 * 1024;
+        for (size_t n_done = 0; n_done < len; ) {
+            const size_t n_piece = std::min(n_piece_max, len - n_done);
+            size_t ret = std::fwrite(static_cast<const char *>(ptr) + n_done, n_piece, 1, fp);
+            if (ret != 1) {
+                throw std::runtime_error(format("write error: %s", strerror(errno)));
+            }
+            n_done += n_piece;
         }
     }
 

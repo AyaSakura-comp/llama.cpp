@@ -3096,7 +3096,13 @@ private:
     }
 
     static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
-        ofs.write((const char *) src, size);
+        // in small pieces, as llama_file::write_raw(): a large write makes the page cache ask for 2 MiB blocks of memory
+        const size_t n_piece_max = 32 * 1024;
+        for (size_t n_done = 0; n_done < size; ) {
+            const size_t n_piece = std::min(n_piece_max, size - n_done);
+            ofs.write((const char *) src + n_done, n_piece);
+            n_done += n_piece;
+        }
         n_written += size;
     }
 
