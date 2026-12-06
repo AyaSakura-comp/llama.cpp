@@ -121,6 +121,9 @@ struct llama_context {
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
+    // stops state_seq_save_file() between its tensor writes
+    void set_state_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
+
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -449,6 +452,9 @@ private:
 
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
+
+    ggml_abort_callback state_abort_callback      = nullptr;
+    void *              state_abort_callback_data = nullptr;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 

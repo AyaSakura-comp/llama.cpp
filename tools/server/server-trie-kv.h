@@ -146,7 +146,11 @@ public:
         bool                                          has_media = false);
 
     // Notify after evict-save completed
-    void on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms);
+    void on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms, bool is_idle = false);
+
+    // the slot to save while the server is idle: the one that the next new conversation takes, when it holds an unsaved conversation
+    // returns -1 when a slot is free to take
+    int32_t idle_save_slot(const std::vector<server_trie_kv_slot_state> & slot_states) const;
 
     // Notify after restore succeeded
     void on_restored(int32_t id_slot, const std::string & filename);

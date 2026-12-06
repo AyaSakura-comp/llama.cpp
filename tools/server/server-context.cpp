@@ -1195,6 +1195,13 @@ private:
     bool    ckpt_at_prompt_end = true;
     // no checkpoint at the last user message when there is one at most this many tokens before it - env: LLAMA_SERVER_CKPT_USER_NEAR
     int32_t n_user_ckpt_near   = 256;
+    // after this time without work, save the conversation that the next new conversation overwrites (< 0 = off) - env: LLAMA_SERVER_IDLE_SAVE_MS
+    int32_t idle_save_ms       = 1000;
+    // a request stopped the last idle save: time of the next try, the wait gets longer each time
+    int64_t t_idle_save_next   = 0;
+    int64_t idle_save_wait_ms  = 0;
+    // part of a file from a stopped idle save, removed at the next idle time
+    mutable std::string idle_save_tmp;
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -1712,6 +1719,11 @@ private:
             if (env_user_near) {
                 n_user_ckpt_near = std::max(0, atoi(env_user_near));
             }
+
+            const char * env_idle_save = getenv("LLAMA_SERVER_IDLE_SAVE_MS");
+            if (env_idle_save) {
+                idle_save_ms = atoi(env_idle_save);
+            }
         }
 
         {
@@ -1848,6 +1860,11 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        if (idle_save_ms >= 0) {
+            queue_tasks.on_idle([this]() {
+                idle_work();
+            }, idle_save_ms);
+        }
 
         metrics.init();
 
@@ -2118,6 +2135,68 @@ private:
         }
         trie_kv->on_evict_saved(slot.id, file, (int32_t) slot.prompt.n_tokens(), ms);
         return true;
+    }
+
+    static bool idle_save_abort(void * data) {
+        return static_cast<server_queue *>(data)->has_pending_work();
+    }
+
+    // idle work: save the conversation that the next new conversation overwrites, so that this request does not wait for the save
+    // a request that comes during the save stops it
+    void idle_work() {
+        if (!trie_kv || idle_save_ms < 0 || sleeping || ctx_tgt == nullptr) {
+            return;
+        }
+        if (!idle_save_tmp.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(idle_save_tmp, ec);
+            idle_save_tmp.clear();
+        }
+        if (ggml_time_ms() < t_idle_save_next || queue_tasks.queue_tasks_deferred_size() > 0) {
+            return;
+        }
+
+        std::vector<server_trie_kv_slot_state> sstates;
+        sstates.reserve(slots.size());
+        for (const auto & s : slots) {
+            server_trie_kv_slot_state st;
+            st.id            = s.id;
+            st.is_processing = s.is_processing();
+            st.n_tokens      = (int32_t) s.prompt.n_tokens();
+            st.t_last_used   = s.t_last_used;
+            sstates.push_back(st);
+        }
+        const int32_t id_save = trie_kv->idle_save_slot(sstates);
+        if (id_save < 0) {
+            return;
+        }
+        server_slot * slot = get_slot_by_id(id_save);
+        if (slot == nullptr) {
+            return;
+        }
+        const std::string file = trie_kv->pending_evict_file(slot->id);
+        if (file.empty()) {
+            return;
+        }
+
+        size_t nb = 0;
+        double ms = 0.0;
+        bool   ok = false;
+        const int64_t t_start = ggml_time_us();
+        // the tasks that only read the server state are served during the save
+        queue_tasks.yield_to_queue([&]() {
+            ok = save_slot_file_internal(*slot, trie_kv->filepath_of(file), true, nb, ms, true);
+        });
+        if (ok) {
+            trie_kv->on_evict_saved(slot->id, file, (int32_t) slot->prompt.n_tokens(), ms, true);
+            idle_save_wait_ms = 0;
+            return;
+        }
+        // a request came or the save failed: wait longer before the next try
+        idle_save_wait_ms = std::min<int64_t>(std::max<int64_t>(2 * idle_save_wait_ms, idle_save_ms), 30000);
+        t_idle_save_next  = ggml_time_ms() + idle_save_wait_ms;
+        SLT_INF(*slot, "trie-kv: stopped the idle save of %s after %.1f ms, next try in %lld ms\n",
+                file.c_str(), (ggml_time_us() - t_start) / 1000.0, (long long) idle_save_wait_ms);
     }
 
     // the slots are about to go away: the next start resumes their conversations from disk
@@ -3240,7 +3319,8 @@ private:
     }
 
     // is_leaf: the file holds one conversation, save only the checkpoints it can resume from
-    bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, bool is_leaf, size_t & n_bytes_out, double & ms_out) const {
+    // can_abort: stop when a request waits, the part of the file that is written stays for idle_work() to remove
+    bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, bool is_leaf, size_t & n_bytes_out, double & ms_out, bool can_abort = false) const {
         n_bytes_out = 0;
         ms_out      = 0.0;
         if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
@@ -3256,12 +3336,33 @@ private:
         GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
 
         const std::string tmp_path = filepath + ".tmp";
+        void * abort_data = const_cast<server_queue *>(&queue_tasks);
+        // removing a large file takes time: a stopped save leaves that for later
+        auto is_stopped = [&]() {
+            if (can_abort && idle_save_abort(abort_data)) {
+                idle_save_tmp = tmp_path;
+                return true;
+            }
+            return false;
+        };
+
+        if (can_abort) {
+            llama_state_set_abort_callback(ctx_tgt, idle_save_abort, abort_data);
+        }
         const size_t nwrite = llama_state_seq_save_file(
             ctx_tgt, tmp_path.c_str(), slot.id,
             reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (can_abort) {
+            llama_state_set_abort_callback(ctx_tgt, nullptr, nullptr);
+        }
         if (nwrite == 0) {
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
+            if (!is_stopped()) {
+                std::error_code ec;
+                std::filesystem::remove(tmp_path, ec);
+            }
+            return false;
+        }
+        if (is_stopped()) {
             return false;
         }
         const slot_ckpt_list checkpoints = is_leaf
@@ -3271,6 +3372,9 @@ private:
         if (!save_slot_checkpoints(tmp_path, slot, checkpoints, nwrite_ckpt)) {
             std::error_code ec;
             std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        if (is_stopped()) {
             return false;
         }
         size_t nwrite_dft = 0;

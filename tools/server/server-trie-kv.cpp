@@ -1119,7 +1119,7 @@ server_trie_kv_plan server_trie_kv::plan(
     return out;
 }
 
-void server_trie_kv::on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms) {
+void server_trie_kv::on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms, bool is_idle) {
     if (id_slot >= 0 && id_slot < (int32_t) holders.size()) {
         if (holders[id_slot].owner == filename) {
             holders[id_slot].dirty = false;
@@ -1128,8 +1128,25 @@ void server_trie_kv::on_evict_saved(int32_t id_slot, const std::string & filenam
     ++stat_evict_saves;
     refresh();
     touch(filename);
-    SRV_INF("trie-kv: saved %d tokens of %s from slot %d before eviction (%.1f ms)\n",
-            n_tokens, filename.c_str(), id_slot, ms);
+    SRV_INF("trie-kv: saved %d tokens of %s from slot %d %s (%.1f ms)\n",
+            n_tokens, filename.c_str(), id_slot, is_idle ? "while idle" : "before eviction", ms);
+}
+
+int32_t server_trie_kv::idle_save_slot(const std::vector<server_trie_kv_slot_state> & slot_states) const {
+    // same order as plan(): an empty slot, then a saved or scratch one, then the least recently used conversation
+    const server_trie_kv_slot_state * spare = nullptr;
+    for (const auto & st : slot_states) {
+        if (st.is_processing) {
+            return -1;
+        }
+        if (st.n_tokens == 0 || pending_evict_file(st.id).empty()) {
+            return -1;
+        }
+        if (spare == nullptr || st.t_last_used < spare->t_last_used) {
+            spare = &st;
+        }
+    }
+    return spare == nullptr ? -1 : spare->id;
 }
 
 void server_trie_kv::on_restored(int32_t id_slot, const std::string & filename) {

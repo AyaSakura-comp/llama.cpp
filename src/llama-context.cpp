@@ -1390,6 +1390,11 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
     cparams.n_threads_batch = n_threads_batch;
 }
 
+void llama_context::set_state_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
+    this->state_abort_callback      = abort_callback;
+    this->state_abort_callback_data = abort_callback_data;
+}
+
 void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
     LLAMA_LOG_DEBUG("%s: call\n", __func__);
 
@@ -3474,9 +3479,15 @@ private:
     std::vector<read_info> rinfos;
 };
 
+// thrown when the abort callback stops a state save
+struct llama_state_abort : public std::runtime_error {
+    llama_state_abort() : std::runtime_error("state save aborted") {}
+};
+
 class llama_io_write_file : public llama_io_write_i {
 public:
-    llama_io_write_file(llama_file * f) : file(f) {}
+    llama_io_write_file(llama_file * f, ggml_abort_callback abort_callback = nullptr, void * abort_callback_data = nullptr)
+        : file(f), abort_callback(abort_callback), abort_callback_data(abort_callback_data) {}
 
     void write(const void * src, size_t size) override {
         file->write_raw(src, size);
@@ -3484,6 +3495,9 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (abort_callback && abort_callback(abort_callback_data)) {
+            throw llama_state_abort();
+        }
         temp_buffer.resize(size);
         ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
         write(temp_buffer.data(), temp_buffer.size());
@@ -3495,6 +3509,8 @@ public:
 
 private:
     llama_file * file;
+    ggml_abort_callback abort_callback;
+    void * abort_callback_data;
     size_t size_written = 0;
     std::vector<uint8_t> temp_buffer;
 };
@@ -4071,7 +4087,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
-    llama_io_write_file io(&file);
+    llama_io_write_file io(&file, state_abort_callback, state_abort_callback_data);
     state_seq_write_data(io, seq_id, 0);
 
     const size_t res = file.tell();
@@ -4699,6 +4715,10 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
     ctx->set_abort_callback(abort_callback, abort_callback_data);
 }
 
+void llama_state_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {
+    ctx->set_state_abort_callback(abort_callback, abort_callback_data);
+}
+
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
 }
@@ -5084,6 +5104,9 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
 
     try {
         return ctx->state_seq_save_file(seq_id, filepath, tokens, n_token_count);
+    } catch (const llama_state_abort &) {
+        LLAMA_LOG_DEBUG("%s: the save was stopped by the abort callback\n", __func__);
+        return 0;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving sequence state file: %s\n", __func__, err.what());
         return 0;

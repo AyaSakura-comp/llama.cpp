@@ -19,6 +19,7 @@ private:
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
+    int64_t time_last_work = 0; // as time_last_task, but tasks that only read the server state do not count
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
     // queues
@@ -45,6 +46,8 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(void)>                 callback_idle;
+    int64_t idle_work_ms = -1;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -68,6 +71,10 @@ public:
 
     // move all deferred tasks back to the main queue, in their order
     void pop_deferred_all();
+
+    // true when a task that changes the server state waits in the queue
+    // thread-safe, the idle work uses it to know when to stop
+    bool has_pending_work();
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
@@ -133,6 +140,13 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Register the function for idle work
+    // it is called on the start_loop() thread when no work task ran for idle_ms, then again at each wait timeout
+    void on_idle(std::function<void(void)> callback, int64_t idle_ms) {
+        callback_idle = std::move(callback);
+        idle_work_ms  = idle_ms;
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

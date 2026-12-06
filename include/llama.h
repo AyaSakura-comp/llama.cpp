@@ -914,6 +914,10 @@ extern "C" {
                const llama_token * tokens,
                           size_t   n_token_count);
 
+    // Set a callback that llama_state_seq_save_file() calls between its tensor writes
+    // When the callback returns true, the save stops and llama_state_seq_save_file() returns 0
+    LLAMA_API void llama_state_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+
     // If tokens_out is NULL, only the token count is reported through n_token_count_out and no state is loaded
     LLAMA_API size_t llama_state_seq_load_file(
             struct llama_context * ctx,
