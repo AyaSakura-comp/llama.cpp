@@ -51,22 +51,32 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
-        // a k-pool indexer caches its per-token rows and the pooled key side by side
-        // (glm5-next: key | gate | pooled, qwen4exp: key | pooled)
-        hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1);
+        // a k-pool indexer stores per-token rows (glm5-next: key | gate, qwen4exp: key) in K storage
+        // and pooled keys in a separate contiguous V plane (v_trans = false) with residue-packed rep indexing,
+        // avoiding 2048B stride sub-channel aliasing (2/16 -> 16/16 DRAM sub-channels) at identical VRAM size.
+        const bool sep_pool_v = (model.hparams.indexer_kpool > 0 && model.hparams.indexer_kpool_row >= 2);
+        if (sep_pool_v) {
+            hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool_row - 1);
+            hparams_idx.n_embd_head_k_swa  = hparams_idx.n_embd_head_k_full;
+            hparams_idx.n_embd_head_v_full = model.hparams.indexer_head_size;
+            hparams_idx.n_embd_head_v_swa  = hparams_idx.n_embd_head_v_full;
+            hparams_idx.n_embd_head_k_mla_impl = 0;
+            hparams_idx.n_embd_head_v_mla_impl = 0;
+        } else {
+            hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1);
+            // fool llama_kv_cache into thinking this is a MLA cache, so it won't cache V tensors
+            hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+            hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+        }
 
         // the cached indexer keys are raw, rotation happens after pooling at read time, so a
         // K-shift must not rotate them while the stream copies in the same update still apply
         hparams_idx.rope_type = LLAMA_ROPE_TYPE_NONE;
 
-        // fool llama_kv_cache into thinking this is a MLA cache, so it won't cache V tensors
-        hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
-        hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
-
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, type_k, sep_pool_v ? type_k : type_v, sep_pool_v ? false : v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
@@ -554,6 +564,11 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     if (ctx_idx) {
         res = res & ctx_idx->apply();
+        // If init_update applied a cross-stream copy or defrag on mem_idx, mark pooled keys stale
+        // so the residue-packed V plane is cleanly rebuilt on the next batch.
+        if (res && !kpool_track() && mem != nullptr && mem->get_kpool() > 0) {
+            mem->mem_idx_stale_set(-1, 0);
+        }
     }
 
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
@@ -584,17 +599,22 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
-    // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
-    const int64_t n_tok = k->ne[0] - n_embd;
-    GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
-
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * v, int64_t n_embd) : ctx(ctx) {
     const int64_t n_cells = k->ne[1]*k->ne[2];
 
-    // Pool indices can refer to other streams. Revisit these full-storage views if that changes:
-    // https://github.com/ggml-org/llama.cpp/pull/27773#discussion_r4130905603
-    key_gate = ggml_view_2d(ctx, k, n_tok,  n_cells, k->nb[1], 0);
-    pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
+    if (v != nullptr) {
+        // Separated SoA planes: K holds per-token key (or key | gate), V holds residue-packed pooled keys.
+        GGML_ASSERT(k->ne[0] > 0 && k->ne[0] % n_embd == 0);
+        GGML_ASSERT(v->ne[0] == n_embd && v->ne[1]*v->ne[2] == n_cells);
+        key_gate = ggml_view_2d(ctx, k, k->ne[0], n_cells, k->nb[1], 0);
+        pooled   = ggml_view_2d(ctx, v, n_embd,   n_cells, v->nb[1], 0);
+    } else {
+        // Fallback AoS layout: rows are the per-token part, then the pooled key.
+        const int64_t n_tok = k->ne[0] - n_embd;
+        GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
+        key_gate = ggml_view_2d(ctx, k, n_tok,  n_cells, k->nb[1], 0);
+        pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
+    }
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggml_tensor * idxs) const {
@@ -613,7 +633,7 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), mem->get_mem_idx()->get_v_storage(il), n_embd);
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)
@@ -857,6 +877,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // the reps of all pools, the padded new entries must not write them
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
+    // Bijection on [0, n_cells) packing every kpool-th rep cell (e.g. 3, 7, 11, ...) into
+    // contiguous 256B rows in the V pooled plane, eliminating 2048B sub-channel aliasing.
+    auto perm_rep = [&](int64_t gc) -> int64_t {
+        if (kpool > 1 && (n_cells % (int64_t) kpool) == 0) {
+            return (gc % (int64_t) kpool) * (n_cells / (int64_t) kpool) + (gc / (int64_t) kpool);
+        }
+        return gc;
+    };
     std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
 
     uint32_t i_new  = 0;
@@ -868,7 +896,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
             const uint32_t j = sq.pools[pi];
 
-            // The pooled key lives in the last member's row.
+            // The pooled key lives in the last member's row (residue-packed in V plane).
             const uint32_t rep = sq.cells[j + kpool - 1].second;
             if (!is_rep.empty()) {
                 is_rep[gcell(sq, rep)] = 1;
@@ -879,7 +907,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
-                nrep[i_new] = gcell(sq, rep);
+                nrep[i_new] = perm_rep(gcell(sq, rep));
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -899,7 +927,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
 
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            pcell[ip] = (int32_t) perm_rep(gcell(sq, rep));
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
@@ -922,13 +950,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             for (uint32_t k = 0; k < kpool; ++k) {
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }
-            nrep[i] = pad_cell;
+            nrep[i] = perm_rep(pad_cell);
         }
     }
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-        pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+        pcell[ip] = (int32_t) perm_rep(dummy_cell); // pool_cells addresses the pooled storage plane
         for (uint32_t k = 0; k < kpool; ++k) {
             pidx[(size_t) ip*kpool + k] = sentinel;
         }

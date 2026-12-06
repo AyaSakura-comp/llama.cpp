@@ -24,6 +24,23 @@ struct gdn_replay_args {
     int64_t         st3[4]; // seq stride in floats
 };
 
+#if defined(GGML_USE_HIP)
+// Streaming GDN state (62.9 MiB/step > 32 MiB MALL): use non-temporal load/store
+// (slc dlc) so dirty state writebacks never pollute MALL or stall MoE Gate+Up.
+typedef uint32_t gdn_u32x4 __attribute__((ext_vector_type(4)));
+static __device__ __forceinline__ float4 gdn_ld_nt_f4(const float4 * ptr) {
+    gdn_u32x4 r = __builtin_nontemporal_load(reinterpret_cast<const gdn_u32x4 *>(__builtin_assume_aligned(ptr, 16)));
+    float4 f;
+    __builtin_memcpy(&f, &r, 16);
+    return f;
+}
+static __device__ __forceinline__ void gdn_st_nt_f4(float4 * ptr, float4 v) {
+    gdn_u32x4 r;
+    __builtin_memcpy(&r, &v, 16);
+    __builtin_nontemporal_store(r, reinterpret_cast<gdn_u32x4 *>(__builtin_assume_aligned(ptr, 16)));
+}
+#endif
+
 template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
@@ -91,7 +108,11 @@ gated_delta_net_cuda(const float * q,
         const float4 * cs4 = (const float4 *) curr_state;
 #pragma unroll
         for (int v = 0; v < v4_per_lane; ++v) {
+#if defined(GGML_USE_HIP)
+            const float4 x = gdn_ld_nt_f4(&cs4[v * lanes_per_col + lane_in_col]);
+#else
             const float4 x = cs4[v * lanes_per_col + lane_in_col];
+#endif
             s_shard[4 * v + 0] = x.x;
             s_shard[4 * v + 1] = x.y;
             s_shard[4 * v + 2] = x.z;
@@ -415,8 +436,13 @@ gated_delta_net_cuda(const float * q,
                     float4 * st4 = (float4 *) (curr_state + col * S_v);
 #pragma unroll
                     for (int v = 0; v < v4_per_lane; ++v) {
-                        st4[v * lanes_per_col + lane_in_col] = make_float4(
+                        const float4 out4 = make_float4(
                             s_shard[4 * v + 0], s_shard[4 * v + 1], s_shard[4 * v + 2], s_shard[4 * v + 3]);
+#if defined(GGML_USE_HIP)
+                        gdn_st_nt_f4(&st4[v * lanes_per_col + lane_in_col], out4);
+#else
+                        st4[v * lanes_per_col + lane_in_col] = out4;
+#endif
                     }
                 } else {
 #pragma unroll
@@ -438,8 +464,13 @@ gated_delta_net_cuda(const float * q,
             float4 * st4 = (float4 *) (state + col * S_v);
 #pragma unroll
             for (int v = 0; v < v4_per_lane; ++v) {
-                st4[v * lanes_per_col + lane_in_col] = make_float4(
+                const float4 out4 = make_float4(
                     s_shard[4 * v + 0], s_shard[4 * v + 1], s_shard[4 * v + 2], s_shard[4 * v + 3]);
+#if defined(GGML_USE_HIP)
+                gdn_st_nt_f4(&st4[v * lanes_per_col + lane_in_col], out4);
+#else
+                st4[v * lanes_per_col + lane_in_col] = out4;
+#endif
             }
         } else {
 #pragma unroll

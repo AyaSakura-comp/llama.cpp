@@ -113,7 +113,7 @@ static __global__ void compact_mask_gfx1151(
         const int ne30_v8 = ne30 >> 3;
         const int64_t s31_v8 = s31 >> 3;
         const uint4 * mask_v8 = (const uint4 *) mask;
-        constexpr bool PACK_QMASK8  = (NCOLS1 == 8);
+        constexpr bool PACK_QMASK8  = (NCOLS1 <= 8);
         constexpr bool PACK_QMASK16 = (NCOLS1 == 16);
         constexpr bool PACK_QMASK   = PACK_QMASK8 || PACK_QMASK16;
         const bool can_pack_qmask = (PACK_QMASK8 && (ne30 < (1 << 24))) || (PACK_QMASK16 && (ne30 < (1 << 16)));
@@ -1256,6 +1256,19 @@ struct decode_params {
     float scale;
 };
 
+using u32x4_dec = uint32_t __attribute__((ext_vector_type(4)));
+using u32x2_dec = uint32_t __attribute__((ext_vector_type(2)));
+
+static __device__ __forceinline__ u32x4_dec dec_ld_b128(const void * ptr) {
+    return __builtin_nontemporal_load(reinterpret_cast<const u32x4_dec *>(__builtin_assume_aligned(ptr, 16)));
+}
+
+static __device__ __forceinline__ u32x2_dec dec_ld_b64(const void * ptr) {
+    return __builtin_nontemporal_load(reinterpret_cast<const u32x2_dec *>(__builtin_assume_aligned(ptr, 8)));
+}
+
+// Single-query decode (nq == 1): 2-stage SW-pipelined b128 K & V (8 halfs/lane = 512B/warp)
+// Eliminates scalar u16 V loads (8x wider) and scalar mrow[cell] loads when mask is binary 0/-inf.
 __launch_bounds__(DEC_NT, 2)
 static __global__ void qsa_decode_splitk_gfx1151(const decode_params p) {
 #if defined(RDNA3)
@@ -1281,7 +1294,9 @@ static __global__ void qsa_decode_splitk_gfx1151(const decode_params p) {
     const int v_stream = (p.ne23 > 1) ? (stream % p.ne23) : 0;
 
     const int64_t list_id = (int64_t) m_stream * p.nq + tok;
-    const int n_ids = p.counts[list_id];
+    const int raw_cnt = p.counts[list_id];
+    const bool zero_mask = (raw_cnt & 0x40000000) != 0;
+    const int n_ids = raw_cnt & 0x3FFFFFFF;
 
     const int per_split = (n_ids + p.n_splits - 1) / p.n_splits;
     const int c_begin   = split * per_split;
@@ -1297,23 +1312,19 @@ static __global__ void qsa_decode_splitk_gfx1151(const decode_params p) {
         return;
     }
 
-    // Load 8 GQA query vectors into LDS (scaled by scale * LOG2E)
     const float qscale = p.scale * LOG2E;
-    {
-        // 256 threads load 8 * 256 = 2048 floats = 512 float4s -> 2 float4s/thread
 #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int idx4 = pass * 256 + t;
-            const int h  = idx4 >> 6;        // 0..7
-            const int d4 = (idx4 & 63) << 2; // 0..252 step 4
-            const float * qsrc = (const float *) ((const char *) p.q
-                + (int64_t) stream * p.q_nb3
-                + (int64_t) (kvh * G + h) * p.q_nb2
-                + (int64_t) tok * p.q_nb1);
-            float4 qv = *(const float4 *) (qsrc + d4);
-            qv.x *= qscale; qv.y *= qscale; qv.z *= qscale; qv.w *= qscale;
-            *(float4 *) (&sQ[h][d4]) = qv;
-        }
+    for (int pass = 0; pass < 2; ++pass) {
+        const int idx4 = pass * 256 + t;
+        const int h  = idx4 >> 6;
+        const int d4 = (idx4 & 63) << 2;
+        const float * qsrc = (const float *) ((const char *) p.q
+            + (int64_t) stream * p.q_nb3
+            + (int64_t) (kvh * G + h) * p.q_nb2
+            + (int64_t) tok * p.q_nb1);
+        float4 qv = *(const float4 *) (qsrc + d4);
+        qv.x *= qscale; qv.y *= qscale; qv.z *= qscale; qv.w *= qscale;
+        *(float4 *) (&sQ[h][d4]) = qv;
     }
     if (t < G) {
         sM[t] = -INFINITY;
@@ -1322,59 +1333,79 @@ static __global__ void qsa_decode_splitk_gfx1151(const decode_params p) {
     __syncthreads();
 
     const int32_t * idx_list = p.indices + list_id * p.cap;
-    const char * kbase = (const char *) p.k + (int64_t) k_stream * p.k_nb3 + (int64_t) kvh * p.k_nb2;
-    const char * vbase = (const char *) p.v + (int64_t) v_stream * p.v_nb3 + (int64_t) kvh * p.v_nb2;
+    const char * kbase = (const char *) p.k + (int64_t) k_stream * p.k_nb3 + (int64_t) kvh * p.k_nb2 + lane * 16;
+    const char * vbase = (const char *) p.v + (int64_t) v_stream * p.v_nb3 + (int64_t) kvh * p.v_nb2 + lane * 16;
     const half * mrow  = (const half *) ((const char *) p.mask + (int64_t) m_stream * p.m_nb3 + (int64_t) tok * p.m_nb1);
 
-    // Preload this thread's query elements for scoring (8 floats per GQA head for lane*8 .. lane*8+7)
-    // Wait: keep sQ in LDS (broadcast/no bank conflict) to save VGPRs; thread t owns dim t for V acc[G].
-    float acc[G];
+    // Each warp owns all 256 dims (8 dims/lane) and accumulates its subset of cells (c = warp, warp+8, ...)
+    float acc[G][8];
 #pragma unroll
     for (int h = 0; h < G; ++h) {
-        acc[h] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[h][j] = 0.0f;
+        }
     }
 
     for (int c0 = c_begin; c0 < c_end; c0 += DEC_CHUNK) {
         const int n_here = min(DEC_CHUNK, c_end - c0);
         if (t < DEC_CHUNK) {
-            sCell[t] = (t < n_here) ? idx_list[c0 + t] : -1;
+            const int32_t raw_idx = (t < n_here) ? idx_list[c0 + t] : -1;
+            sCell[t] = (raw_idx >= 0) ? (raw_idx & 0x00FFFFFF) : -1;
         }
         __syncthreads();
 
-        // Phase A: 8 warps score up to 64 cells; 1 warp = 1 cell, 32 lanes * 8 halfs (uint4) = 512B coalesced burst!
-        for (int c = warp; c < n_here; c += DEC_WARPS) {
-            const int cell = sCell[c];
-            if (cell < 0) {
-                if (lane < G) sP[lane][c] = -INFINITY;
-                continue;
-            }
-            const uint4 raw = *(const uint4 *) (kbase + (int64_t) cell * p.k_nb1 + lane * 16);
-            const half2 * h2 = (const half2 *) &raw;
-            const float2 k0 = __half22float2(h2[0]);
-            const float2 k1 = __half22float2(h2[1]);
-            const float2 k2 = __half22float2(h2[2]);
-            const float2 k3 = __half22float2(h2[3]);
-
-            const float mv = __half2float(mrow[cell]);
-            const float mb = (mv == -INFINITY) ? -INFINITY : (mv * LOG2E);
-
-#pragma unroll
-            for (int h = 0; h < G; ++h) {
-                const float4 qa = *(const float4 *) (&sQ[h][lane * 8]);
-                const float4 qb = *(const float4 *) (&sQ[h][lane * 8 + 4]);
-                float d0 = fmaf(k0.x, qa.x, k0.y * qa.y);
-                float d1 = fmaf(k1.x, qa.z, k1.y * qa.w);
-                d0 = fmaf(k2.x, qb.x, fmaf(k2.y, qb.y, d0));
-                d1 = fmaf(k3.x, qb.z, fmaf(k3.y, qb.w, d1));
-                const float s = wave_sum32(d0 + d1);
-                if (lane == 0) {
-                    sP[h][c] = (mb == -INFINITY) ? -INFINITY : (s + mb);
+        // Phase A: 2-stage SW-pipelined b128 K scoring (8 warps in parallel)
+        if (warp < n_here) {
+            int cell_cur = sCell[warp];
+            u32x4_dec raw_cur = (cell_cur >= 0) ? dec_ld_b128(kbase + (int64_t) cell_cur * p.k_nb1) : u32x4_dec{0, 0, 0, 0};
+            for (int c = warp; c < n_here; c += DEC_WARPS) {
+                const int c_nxt = c + DEC_WARPS;
+                int cell_nxt = -1;
+                u32x4_dec raw_nxt = {0, 0, 0, 0};
+                if (c_nxt < n_here) {
+                    cell_nxt = sCell[c_nxt];
+                    if (cell_nxt >= 0) {
+                        raw_nxt = dec_ld_b128(kbase + (int64_t) cell_nxt * p.k_nb1);
+                    }
                 }
+                __builtin_amdgcn_sched_barrier(0);
+                if (cell_cur < 0) {
+                    if (lane < G) sP[lane][c] = -INFINITY;
+                } else {
+                    const half2 * h2 = (const half2 *) &raw_cur;
+                    const float2 k0 = __half22float2(h2[0]);
+                    const float2 k1 = __half22float2(h2[1]);
+                    const float2 k2 = __half22float2(h2[2]);
+                    const float2 k3 = __half22float2(h2[3]);
+
+                    float mb = 0.0f;
+                    if (!zero_mask) {
+                        const float mv = __half2float(mrow[cell_cur]);
+                        mb = (mv == -INFINITY) ? -INFINITY : (mv * LOG2E);
+                    }
+#pragma unroll
+                    for (int h = 0; h < G; ++h) {
+                        const float4 qa = *(const float4 *) (&sQ[h][lane * 8]);
+                        const float4 qb = *(const float4 *) (&sQ[h][lane * 8 + 4]);
+                        float d0 = fmaf(k0.x, qa.x, k0.y * qa.y);
+                        float d1 = fmaf(k1.x, qa.z, k1.y * qa.w);
+                        d0 = fmaf(k2.x, qb.x, fmaf(k2.y, qb.y, d0));
+                        d1 = fmaf(k3.x, qb.z, fmaf(k3.y, qb.w, d1));
+                        const float s = wave_sum32(d0 + d1);
+                        if (lane == 0) {
+                            sP[h][c] = (mb == -INFINITY) ? -INFINITY : (s + mb);
+                        }
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                cell_cur = cell_nxt;
+                raw_cur  = raw_nxt;
             }
         }
         __syncthreads();
 
-        // Phase B: online softmax update per GQA head (warp w owns head w, 32 lanes cover 64 cells = 2 cells/lane)
+        // Phase B: online softmax update per GQA head
         {
             const int h = warp;
             const float a = (lane < n_here) ? sP[h][lane] : -INFINITY;
@@ -1396,33 +1427,348 @@ static __global__ void qsa_decode_splitk_gfx1151(const decode_params p) {
         }
         __syncthreads();
 
-        // Rescale V accumulators
+        // Rescale V accumulators uniformly across all 8 warps
 #pragma unroll
         for (int h = 0; h < G; ++h) {
-            acc[h] *= sAlpha[h];
+            const float al = sAlpha[h];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[h][j] *= al;
+            }
         }
 
-        // Phase C: accumulate V (256 threads = 256 dims, 100% coalesced 512B reads across warp)
-        for (int c = 0; c < n_here; ++c) {
-            const int cell = sCell[c];
-            if (cell < 0) continue;
-            const float v = __half2float(*(const half *) (vbase + (int64_t) cell * p.v_nb1 + t * 2));
+        // Phase C: 2-stage SW-pipelined b128 V accumulation (8 warps x 8 dims/lane = 512B/warp!)
+        if (warp < n_here) {
+            int cell_cur = sCell[warp];
+            u32x4_dec raw_cur = (cell_cur >= 0) ? dec_ld_b128(vbase + (int64_t) cell_cur * p.v_nb1) : u32x4_dec{0, 0, 0, 0};
+            for (int c = warp; c < n_here; c += DEC_WARPS) {
+                const int c_nxt = c + DEC_WARPS;
+                int cell_nxt = -1;
+                u32x4_dec raw_nxt = {0, 0, 0, 0};
+                if (c_nxt < n_here) {
+                    cell_nxt = sCell[c_nxt];
+                    if (cell_nxt >= 0) {
+                        raw_nxt = dec_ld_b128(vbase + (int64_t) cell_nxt * p.v_nb1);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                if (cell_cur >= 0) {
+                    const half2 * h2 = (const half2 *) &raw_cur;
+                    const float2 v0 = __half22float2(h2[0]);
+                    const float2 v1 = __half22float2(h2[1]);
+                    const float2 v2 = __half22float2(h2[2]);
+                    const float2 v3 = __half22float2(h2[3]);
 #pragma unroll
-            for (int h = 0; h < G; ++h) {
-                acc[h] = fmaf(sP[h][c], v, acc[h]);
+                    for (int h = 0; h < G; ++h) {
+                        const float w = sP[h][c];
+                        acc[h][0] = fmaf(w, v0.x, acc[h][0]);
+                        acc[h][1] = fmaf(w, v0.y, acc[h][1]);
+                        acc[h][2] = fmaf(w, v1.x, acc[h][2]);
+                        acc[h][3] = fmaf(w, v1.y, acc[h][3]);
+                        acc[h][4] = fmaf(w, v2.x, acc[h][4]);
+                        acc[h][5] = fmaf(w, v2.y, acc[h][5]);
+                        acc[h][6] = fmaf(w, v3.x, acc[h][6]);
+                        acc[h][7] = fmaf(w, v3.y, acc[h][7]);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                cell_cur = cell_nxt;
+                raw_cur  = raw_nxt;
             }
         }
         __syncthreads();
     }
 
-    // Write partial outputs
+    // Cross-warp reduction of acc[G][8] reusing sQ[8][256] (zero extra LDS!)
 #pragma unroll
     for (int h = 0; h < G; ++h) {
-        p.part_acc[(slot * G + h) * D + t] = acc[h];
+        *(float4 *) (&sQ[warp][lane * 8 + 0]) = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+        *(float4 *) (&sQ[warp][lane * 8 + 4]) = make_float4(acc[h][4], acc[h][5], acc[h][6], acc[h][7]);
+        __syncthreads();
+        float sum = sQ[0][t] + sQ[1][t] + sQ[2][t] + sQ[3][t]
+                  + sQ[4][t] + sQ[5][t] + sQ[6][t] + sQ[7][t];
+        p.part_acc[(slot * G + h) * D + t] = sum;
+        __syncthreads();
     }
     if (t < G) {
         p.part_ml[(slot * G + t) * 2 + 0] = sM[t];
         p.part_ml[(slot * G + t) * 2 + 1] = sL[t];
+    }
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Multi-query union decode (NQ = 2..4, e.g. MTP verify M=3):
+// Reads every shared K (b128) and V (b64) vector ONCE across all NQ queries!
+template <int NQ>
+__launch_bounds__(DEC_NT, 2)
+static __global__ void qsa_decode_splitk_multiq_gfx1151(const decode_params p) {
+#if defined(RDNA3)
+    __shared__ __align__(16) float sQ[NQ][G][D];
+    __shared__ float sP[NQ][G][DEC_CHUNK];
+    __shared__ int   sCell[DEC_CHUNK];
+    __shared__ uint8_t sMask[DEC_CHUNK];
+    __shared__ float sM[NQ][G];
+    __shared__ float sL[NQ][G];
+    __shared__ float sAlpha[NQ][G];
+
+    const int split  = blockIdx.x;
+    const int kvh    = blockIdx.y;
+    const int stream = blockIdx.z;
+
+    const int t    = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+
+    const int m_stream = (p.ne33 > 1) ? (stream % p.ne33) : 0;
+    const int k_stream = (p.ne13 > 1) ? (stream % p.ne13) : 0;
+    const int v_stream = (p.ne23 > 1) ? (stream % p.ne23) : 0;
+
+    const int raw_cnt = p.counts[m_stream];
+    const bool zero_mask = (raw_cnt & 0x40000000) != 0;
+    const int n_ids = raw_cnt & 0x3FFFFFFF;
+
+    const int per_split = (n_ids + p.n_splits - 1) / p.n_splits;
+    const int c_begin   = split * per_split;
+    const int c_end     = min(c_begin + per_split, n_ids);
+
+    if (c_begin >= c_end) {
+        if (t < NQ * G) {
+            const int q = t / G;
+            const int h = t % G;
+            const int64_t qs = (int64_t) stream * NQ + q;
+            const int64_t slot = (qs * p.n_head_kv + kvh) * p.n_splits + split;
+            p.part_ml[(slot * G + h) * 2 + 0] = -INFINITY;
+            p.part_ml[(slot * G + h) * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    // Stage all NQ x G query vectors into LDS (exact FP32, pre-scaled by scale * LOG2E)
+    const float qscale = p.scale * LOG2E;
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx4 = pass * 256 + t;
+            const int h  = idx4 >> 6;
+            const int d4 = (idx4 & 63) << 2;
+            const float * qsrc = (const float *) ((const char *) p.q
+                + (int64_t) stream * p.q_nb3
+                + (int64_t) (kvh * G + h) * p.q_nb2
+                + (int64_t) q * p.q_nb1);
+            float4 qv = *(const float4 *) (qsrc + d4);
+            qv.x *= qscale; qv.y *= qscale; qv.z *= qscale; qv.w *= qscale;
+            *(float4 *) (&sQ[q][h][d4]) = qv;
+        }
+    }
+    if (t < NQ * G) {
+        const int q = t / G;
+        const int h = t % G;
+        sM[q][h] = -INFINITY;
+        sL[q][h] = 0.0f;
+    }
+    __syncthreads();
+
+    const int32_t * idx_list = p.indices + (int64_t) m_stream * p.cap;
+    const char * kbase = (const char *) p.k + (int64_t) k_stream * p.k_nb3 + (int64_t) kvh * p.k_nb2 + lane * 16;
+    const int pair   = warp >> 1; // 0..3 (4 parallel cell pipelines for V)
+    const int half_d = warp & 1;  // 0..1 (128 dims/warp -> 4 dims/lane = b64 coalesced!)
+    const int v_dim0 = half_d * 128 + lane * 4;
+    const char * vbase = (const char *) p.v + (int64_t) v_stream * p.v_nb3 + (int64_t) kvh * p.v_nb2 + v_dim0 * 2;
+    const char * mbase = (const char *) p.mask + (int64_t) m_stream * p.m_nb3;
+
+    float acc[NQ][G][4];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[q][h][j] = 0.0f;
+            }
+        }
+    }
+
+    for (int c0 = c_begin; c0 < c_end; c0 += DEC_CHUNK) {
+        const int n_here = min(DEC_CHUNK, c_end - c0);
+        if (t < DEC_CHUNK) {
+            if (t < n_here) {
+                const uint32_t raw_idx = (uint32_t) idx_list[c0 + t];
+                sCell[t] = (int) (raw_idx & 0x00FFFFFFu);
+                sMask[t] = zero_mask ? (uint8_t) (raw_idx >> 24) : (uint8_t) ((1u << NQ) - 1u);
+            } else {
+                sCell[t] = -1;
+                sMask[t] = 0;
+            }
+        }
+        __syncthreads();
+
+        // Phase A: 2-stage SW-pipelined b128 K scoring shared across all NQ queries!
+        if (warp < n_here) {
+            int cell_cur = sCell[warp];
+            uint8_t qm_cur = sMask[warp];
+            u32x4_dec raw_cur = (cell_cur >= 0) ? dec_ld_b128(kbase + (int64_t) cell_cur * p.k_nb1) : u32x4_dec{0, 0, 0, 0};
+            for (int c = warp; c < n_here; c += DEC_WARPS) {
+                const int c_nxt = c + DEC_WARPS;
+                int cell_nxt = -1;
+                uint8_t qm_nxt = 0;
+                u32x4_dec raw_nxt = {0, 0, 0, 0};
+                if (c_nxt < n_here) {
+                    cell_nxt = sCell[c_nxt];
+                    qm_nxt   = sMask[c_nxt];
+                    if (cell_nxt >= 0) {
+                        raw_nxt = dec_ld_b128(kbase + (int64_t) cell_nxt * p.k_nb1);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                if (cell_cur < 0) {
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        if (lane < G) sP[q][lane][c] = -INFINITY;
+                    }
+                } else {
+                    const half2 * h2 = (const half2 *) &raw_cur;
+                    const float2 k0 = __half22float2(h2[0]);
+                    const float2 k1 = __half22float2(h2[1]);
+                    const float2 k2 = __half22float2(h2[2]);
+                    const float2 k3 = __half22float2(h2[3]);
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        if ((qm_cur & (1u << q)) == 0) {
+                            if (lane < G) sP[q][lane][c] = -INFINITY;
+                            continue;
+                        }
+                        float mb = 0.0f;
+                        if (!zero_mask) {
+                            const half * mr = (const half *) (mbase + (int64_t) q * p.m_nb1);
+                            const float mv = __half2float(mr[cell_cur]);
+                            mb = (mv == -INFINITY) ? -INFINITY : (mv * LOG2E);
+                        }
+                        if (mb == -INFINITY) {
+                            if (lane < G) sP[q][lane][c] = -INFINITY;
+                            continue;
+                        }
+#pragma unroll
+                        for (int h = 0; h < G; ++h) {
+                            const float4 qa = *(const float4 *) (&sQ[q][h][lane * 8]);
+                            const float4 qb = *(const float4 *) (&sQ[q][h][lane * 8 + 4]);
+                            float d0 = fmaf(k0.x, qa.x, k0.y * qa.y);
+                            float d1 = fmaf(k1.x, qa.z, k1.y * qa.w);
+                            d0 = fmaf(k2.x, qb.x, fmaf(k2.y, qb.y, d0));
+                            d1 = fmaf(k3.x, qb.z, fmaf(k3.y, qb.w, d1));
+                            const float s = wave_sum32(d0 + d1);
+                            if (lane == 0) {
+                                sP[q][h][c] = s + mb;
+                            }
+                        }
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                cell_cur = cell_nxt;
+                qm_cur   = qm_nxt;
+                raw_cur  = raw_nxt;
+            }
+        }
+        __syncthreads();
+
+        // Phase B: online softmax for each (q, h)
+        {
+            const int h = warp;
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                const float a = (lane < n_here) ? sP[q][h][lane] : -INFINITY;
+                const float b = (lane + 32 < n_here) ? sP[q][h][lane + 32] : -INFINITY;
+                const float mx = wave_max32(fmaxf(a, b));
+                const float m_old = sM[q][h];
+                const float m_new = fmaxf(m_old, mx);
+                const float alpha = (m_new == -INFINITY) ? 1.0f : (m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new));
+                const float ea = (lane < n_here && a > -INFINITY) ? exp2f(a - m_new) : 0.0f;
+                const float eb = (lane + 32 < n_here && b > -INFINITY) ? exp2f(b - m_new) : 0.0f;
+                if (lane < n_here)      sP[q][h][lane]      = ea;
+                if (lane + 32 < n_here) sP[q][h][lane + 32] = eb;
+                const float l_add = wave_sum32(ea + eb);
+                if (lane == 0) {
+                    sM[q][h]     = m_new;
+                    sL[q][h]     = sL[q][h] * alpha + l_add;
+                    sAlpha[q][h] = alpha;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Rescale V accumulators
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float al = sAlpha[q][h];
+                acc[q][h][0] *= al; acc[q][h][1] *= al; acc[q][h][2] *= al; acc[q][h][3] *= al;
+            }
+        }
+
+        // Phase C: 2-stage SW-pipelined b64 V load (4 warp-pairs x 4 dims/lane = 256B/warp) shared across all NQ queries!
+        if (pair < n_here) {
+            int cell_cur = sCell[pair];
+            u32x2_dec raw_cur = (cell_cur >= 0) ? dec_ld_b64(vbase + (int64_t) cell_cur * p.v_nb1) : u32x2_dec{0, 0};
+            for (int c = pair; c < n_here; c += 4) {
+                const int c_nxt = c + 4;
+                int cell_nxt = -1;
+                u32x2_dec raw_nxt = {0, 0};
+                if (c_nxt < n_here) {
+                    cell_nxt = sCell[c_nxt];
+                    if (cell_nxt >= 0) {
+                        raw_nxt = dec_ld_b64(vbase + (int64_t) cell_nxt * p.v_nb1);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                if (cell_cur >= 0) {
+                    const half2 * h2 = (const half2 *) &raw_cur;
+                    const float2 v0 = __half22float2(h2[0]);
+                    const float2 v1 = __half22float2(h2[1]);
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+#pragma unroll
+                        for (int h = 0; h < G; ++h) {
+                            const float w = sP[q][h][c];
+                            acc[q][h][0] = fmaf(w, v0.x, acc[q][h][0]);
+                            acc[q][h][1] = fmaf(w, v0.y, acc[q][h][1]);
+                            acc[q][h][2] = fmaf(w, v1.x, acc[q][h][2]);
+                            acc[q][h][3] = fmaf(w, v1.y, acc[q][h][3]);
+                        }
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                cell_cur = cell_nxt;
+                raw_cur  = raw_nxt;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Reduce 4 warp-pairs reusing sQ[0][0..3][0..255] (zero extra LDS!)
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const int64_t qs   = (int64_t) stream * NQ + q;
+        const int64_t slot = (qs * p.n_head_kv + kvh) * p.n_splits + split;
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            *(float4 *) (&sQ[0][pair][v_dim0]) = make_float4(acc[q][h][0], acc[q][h][1], acc[q][h][2], acc[q][h][3]);
+            __syncthreads();
+            const float sum = sQ[0][0][t] + sQ[0][1][t] + sQ[0][2][t] + sQ[0][3][t];
+            p.part_acc[(slot * G + h) * D + t] = sum;
+            __syncthreads();
+        }
+    }
+    if (t < NQ * G) {
+        const int q = t / G;
+        const int h = t % G;
+        const int64_t qs   = (int64_t) stream * NQ + q;
+        const int64_t slot = (qs * p.n_head_kv + kvh) * p.n_splits + split;
+        p.part_ml[(slot * G + h) * 2 + 0] = sM[q][h];
+        p.part_ml[(slot * G + h) * 2 + 1] = sL[q][h];
     }
 #else
     GGML_UNUSED(p);
@@ -1539,32 +1885,49 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const bool vec8 = (nkv % 8 == 0) && (s31 % 8 == 0) && (s33 % 8 == 0) && (((uintptr_t) mask->data) % 16 == 0);
 
-    // Decode path (nq <= 4): sparse gather + Split-K
+    // Decode path (nq <= 4): sparse gather + Split-K (union KV sharing for nq = 2..4!)
     if (nq <= 4) {
         if (nkv < 2048 || n_kv_max_query >= nkv) {
             return false; // small KV: existing tile/mma dense kernel is already tiny
         }
-        const int cap = (int) std::min<int64_t>(nkv, n_kv_max_query);
-        const size_t n_lists = (size_t) nq * ne33;
+        const bool use_multiq = (nq >= 2 && nq <= 4 && vec8 && nkv < (1 << 24));
+        const int cap = use_multiq
+            ? (int) std::min<int64_t>(nkv, (int64_t) n_kv_max_query * nq)
+            : (int) std::min<int64_t>(nkv, n_kv_max_query);
+        const size_t n_lists = use_multiq ? (size_t) ne33 : ((size_t) nq * ne33);
 
         ggml_cuda_pool_alloc<int32_t> sparse_buf(ctx.pool(), n_lists * (size_t) cap + n_lists);
         int32_t * indices = sparse_buf.get();
         int32_t * counts  = indices + n_lists * (size_t) cap;
 
-        const dim3 cgrid(nq, ne33, 1);
         const dim3 cblk(256, 1, 1);
-        if (vec8) {
-            fa1151_qsa::compact_mask_gfx1151<1, false, true><<<cgrid, cblk, 0, stream>>>(
-                (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+        if (use_multiq) {
+            const dim3 cgrid(1, ne33, 1);
+            if (nq == 2) {
+                fa1151_qsa::compact_mask_gfx1151<2, false, true><<<cgrid, cblk, 0, stream>>>(
+                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+            } else if (nq == 3) {
+                fa1151_qsa::compact_mask_gfx1151<3, false, true><<<cgrid, cblk, 0, stream>>>(
+                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+            } else {
+                fa1151_qsa::compact_mask_gfx1151<4, false, true><<<cgrid, cblk, 0, stream>>>(
+                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+            }
         } else {
-            fa1151_qsa::compact_mask_gfx1151<1, false, false><<<cgrid, cblk, 0, stream>>>(
-                (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+            const dim3 cgrid(nq, ne33, 1);
+            if (vec8) {
+                fa1151_qsa::compact_mask_gfx1151<1, false, true><<<cgrid, cblk, 0, stream>>>(
+                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+            } else {
+                fa1151_qsa::compact_mask_gfx1151<1, false, false><<<cgrid, cblk, 0, stream>>>(
+                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
+            }
         }
 
-        // Choose n_splits to fill 40 CUs nicely while keeping >= 64 cells per split
+        // Choose n_splits to fill all 40 CUs (2*WGP count on RDNA3 where nsm reports WGPs) with >= 1.6 WGs/CU
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-        const int base_blocks = nq * n_stream * n_hkv;
-        int n_splits = std::max(1, (2 * nsm + base_blocks - 1) / base_blocks);
+        const int base_blocks = use_multiq ? (n_stream * n_hkv) : (nq * n_stream * n_hkv);
+        int n_splits = std::max(1, (4 * nsm + base_blocks - 1) / base_blocks);
         const int max_splits = std::max(1, (cap + 63) / 64);
         n_splits = std::min(n_splits, std::min(max_splits, 32));
 
@@ -1599,7 +1962,18 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
         dp.n_splits  = n_splits;
         dp.scale     = scale;
 
-        fa1151_qsa::qsa_decode_splitk_gfx1151<<<dim3(n_splits, n_hkv, nq * n_stream), dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+        if (use_multiq) {
+            const dim3 dgrid(n_splits, n_hkv, n_stream);
+            if (nq == 2) {
+                fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<2><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+            } else if (nq == 3) {
+                fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<3><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+            } else {
+                fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<4><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+            }
+        } else {
+            fa1151_qsa::qsa_decode_splitk_gfx1151<<<dim3(n_splits, n_hkv, nq * n_stream), dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+        }
         fa1151_qsa::qsa_decode_combine_gfx1151<<<dim3(n_head, nq * n_stream), dim3(256), 0, stream>>>(dp);
         CUDA_CHECK(cudaGetLastError());
         return true;

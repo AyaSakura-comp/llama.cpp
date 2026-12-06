@@ -3296,7 +3296,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (w_norm && rms_n->src[0] == post_n &&
                 ggml_can_fuse_subgraph(cgraph, i, 6, hc_rms_ops, out_nodes, 2) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, out_nodes, 2) &&
-                ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post_n, rms_n, w_norm, mul_n, node, cgraph->nodes[i + 2])) {
+                (ggml_cuda_gfx1151_swpipe_dsv4_hc_post_rms_norm_q8_1(*cuda_ctx, post_n, rms_n, w_norm, mul_n, node, cgraph->nodes[i + 2]) ||
+                 ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post_n, rms_n, w_norm, mul_n, node, cgraph->nodes[i + 2]))) {
             return 5;
         }
     }
@@ -3319,7 +3320,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (w_norm && rms_n->src[0] == post_n &&
                 ggml_can_fuse_subgraph(cgraph, i, 5, hc_rms_ops, out_nodes, 2) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, out_nodes, 2) &&
-                ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post_n, rms_n, w_norm, mul_n, node, cgraph->nodes[i + 1])) {
+                (ggml_cuda_gfx1151_swpipe_dsv4_hc_post_rms_norm_q8_1(*cuda_ctx, post_n, rms_n, w_norm, mul_n, node, cgraph->nodes[i + 1]) ||
+                 ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post_n, rms_n, w_norm, mul_n, node, cgraph->nodes[i + 1]))) {
             return 4;
         }
     }

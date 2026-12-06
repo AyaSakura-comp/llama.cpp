@@ -2862,7 +2862,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 }
             } break;
         case GGML_OP_MUL_MAT_ROWS:
-            ggml_cuda_mul_mat_rows_q(ctx, dst->src[0], dst->src[1], dst->src[2], dst);
+            if (!ggml_cuda_gfx1151_swpipe_mul_mat_rows(ctx, dst->src[0], dst->src[1], dst->src[2], dst)) {
+                ggml_cuda_mul_mat_rows_q(ctx, dst->src[0], dst->src[1], dst->src[2], dst);
+            }
             break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);

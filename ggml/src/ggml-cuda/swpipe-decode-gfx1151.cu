@@ -47,6 +47,8 @@ namespace swpipe1151 {
 
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
+typedef uint32_t u32_u1 __attribute__((aligned(1)));
+typedef uint16_t u16_u1 __attribute__((aligned(1)));
 
 // Deduplicated active-expert descriptor built on GPU per MoE layer
 struct MoeDedupTable {
@@ -237,8 +239,12 @@ static __device__ __forceinline__ float2 half2_bits_to_float2(uint32_t bits) {
                        fp16_bits_to_f32(static_cast<uint16_t>(bits >> 16)));
 }
 
+static __device__ __forceinline__ float fast_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + exp2f(-x * 1.44269504088896340736f));
+}
+
 static __device__ __forceinline__ float fast_silu_f32(float x) {
-    return x / (1.0f + expf(-x));
+    return x * fast_sigmoid_f32(x);
 }
 
 static __device__ __forceinline__ u32x4 ld_u32x4(const void * p) {
@@ -263,6 +269,39 @@ static __device__ __forceinline__ uint32_t ld_u32_unaligned(const void * p) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
     return v;
+}
+
+// Non-temporal (slc dlc) cold-weight streaming loads: bypass 32 MiB MALL so
+// HotExpertArena + residue-packed PooledK + GDN states stay resident at ~831 GB/s.
+static __device__ __forceinline__ u32x4 ld_nt_u32x4(const void * p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(__builtin_assume_aligned(p, 16)));
+}
+
+static __device__ __forceinline__ u32x2 ld_nt_u32x2(const void * p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const u32x2 *>(__builtin_assume_aligned(p, 8)));
+}
+
+static __device__ __forceinline__ uint32_t ld_nt_u32(const void * p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(__builtin_assume_aligned(p, 4)));
+}
+
+static __device__ __forceinline__ uint32_t ld_nt_u32_unaligned(const void * p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const u32_u1 *>(p));
+}
+
+static __device__ __forceinline__ uint16_t ld_nt_u16_unaligned(const void * p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const u16_u1 *>(p));
+}
+
+static __device__ __forceinline__ uint8_t ld_nt_u8(const void * p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const uint8_t *>(p));
+}
+
+static __device__ __forceinline__ float4 ld_nt_f4(const void * p) {
+    u32x4 r = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(__builtin_assume_aligned(p, 16)));
+    float4 f;
+    __builtin_memcpy(&f, &r, 16);
+    return f;
 }
 
 static __device__ __forceinline__ float e8m0_to_f32_half_swpipe(uint8_t x) {
@@ -309,14 +348,22 @@ struct RawYQ8_0 {
     half d8;
 };
 
+template <bool NT = true>
 static __device__ __forceinline__ RawLaneQ8_0 load_q8_0_lane(const uint8_t * row_ptr, int k256, int lane) {
     const int blk = lane >> 2;
     const int iqs = 2 * (lane & 3);
     const block_q8_0 * bq = reinterpret_cast<const block_q8_0 *>(row_ptr) + k256 * 8 + blk;
     RawLaneQ8_0 r;
-    r.v0 = get_int_b2(bq->qs, iqs + 0);
-    r.v1 = get_int_b2(bq->qs, iqs + 1);
-    r.d  = bq->d;
+    if constexpr (NT) {
+        r.v0 = static_cast<int>(ld_nt_u32_unaligned(bq->qs + 4 * (iqs + 0)));
+        r.v1 = static_cast<int>(ld_nt_u32_unaligned(bq->qs + 4 * (iqs + 1)));
+        const uint16_t db = ld_nt_u16_unaligned(&bq->d);
+        __builtin_memcpy(&r.d, &db, 2);
+    } else {
+        r.v0 = get_int_b2(bq->qs, iqs + 0);
+        r.v1 = get_int_b2(bq->qs, iqs + 1);
+        r.d  = bq->d;
+    }
     return r;
 }
 
@@ -359,7 +406,7 @@ struct UnpackedQ4 {
     float d;
 };
 
-template <ggml_type QTYPE, int VDR>
+template <ggml_type QTYPE, int VDR, bool NT = true>
 static __device__ __forceinline__ RawLaneQ4<VDR> load_q4_lane(const uint8_t * row_ptr, int k_step, int lane) {
     constexpr int blks_per_step = (VDR == 2) ? 16 : 8;
     const int blk = (VDR == 2) ? (lane >> 1) : (lane >> 2);
@@ -367,26 +414,50 @@ static __device__ __forceinline__ RawLaneQ4<VDR> load_q4_lane(const uint8_t * ro
     RawLaneQ4<VDR> r;
     if constexpr (QTYPE == GGML_TYPE_MXFP4) {
         const block_mxfp4 * bq = reinterpret_cast<const block_mxfp4 *>(row_ptr) + k_step * blks_per_step + blk;
+        if constexpr (NT) {
 #pragma unroll
-        for (int i = 0; i < VDR; ++i) {
-            r.v[i] = ld_u32_unaligned(bq->qs + 4 * (iqs + i));
+            for (int i = 0; i < VDR; ++i) {
+                r.v[i] = ld_nt_u32_unaligned(bq->qs + 4 * (iqs + i));
+            }
+            r.d_raw = static_cast<uint16_t>(ld_nt_u8(&bq->e));
+        } else {
+#pragma unroll
+            for (int i = 0; i < VDR; ++i) {
+                r.v[i] = ld_u32_unaligned(bq->qs + 4 * (iqs + i));
+            }
+            r.d_raw = static_cast<uint16_t>(bq->e);
         }
-        r.d_raw = static_cast<uint16_t>(bq->e);
     } else if constexpr (QTYPE == GGML_TYPE_Q4_0) {
         const block_q4_0 * bq = reinterpret_cast<const block_q4_0 *>(row_ptr) + k_step * blks_per_step + blk;
+        if constexpr (NT) {
 #pragma unroll
-        for (int i = 0; i < VDR; ++i) {
-            r.v[i] = static_cast<uint32_t>(get_int_b2(bq->qs, iqs + i));
+            for (int i = 0; i < VDR; ++i) {
+                r.v[i] = ld_nt_u32_unaligned(bq->qs + 4 * (iqs + i));
+            }
+            r.d_raw = ld_nt_u16_unaligned(&bq->d);
+        } else {
+#pragma unroll
+            for (int i = 0; i < VDR; ++i) {
+                r.v[i] = static_cast<uint32_t>(get_int_b2(bq->qs, iqs + i));
+            }
+            r.d_raw = ld_u16(&bq->d);
         }
-        r.d_raw = ld_u16(&bq->d);
     } else {
         static_assert(QTYPE == GGML_TYPE_IQ4_NL, "unsupported Q4 type");
         const block_iq4_nl * bq = reinterpret_cast<const block_iq4_nl *>(row_ptr) + k_step * blks_per_step + blk;
+        if constexpr (NT) {
 #pragma unroll
-        for (int i = 0; i < VDR; ++i) {
-            r.v[i] = static_cast<uint32_t>(get_int_b2(bq->qs, iqs + i));
+            for (int i = 0; i < VDR; ++i) {
+                r.v[i] = ld_nt_u32_unaligned(bq->qs + 4 * (iqs + i));
+            }
+            r.d_raw = ld_nt_u16_unaligned(&bq->d);
+        } else {
+#pragma unroll
+            for (int i = 0; i < VDR; ++i) {
+                r.v[i] = static_cast<uint32_t>(get_int_b2(bq->qs, iqs + i));
+            }
+            r.d_raw = ld_u16(&bq->d);
         }
-        r.d_raw = ld_u16(&bq->d);
     }
     return r;
 }
@@ -482,14 +553,21 @@ struct RawLaneQ4K {
     uint32_t v0, v1;
 };
 
+template <bool NT = true>
 static __device__ __forceinline__ RawLaneQ4K load_q4k_lane(const uint8_t * row_ptr, int kbx, int sub) {
     const uint8_t * bp = row_ptr + (size_t) kbx * sizeof(block_q4_K);
     const int bq8_off  = 2 * (sub >> 2);
     const int col      = sub & 3;
     RawLaneQ4K r;
-    r.hdr = ld_u32x4(bp);
-    r.v0  = ld_u32(bp + 16 + 16 * bq8_off + 4 * col);
-    r.v1  = ld_u32(bp + 32 + 16 * bq8_off + 4 * col);
+    if constexpr (NT) {
+        r.hdr = ld_nt_u32x4(bp);
+        r.v0  = ld_nt_u32(bp + 16 + 16 * bq8_off + 4 * col);
+        r.v1  = ld_nt_u32(bp + 32 + 16 * bq8_off + 4 * col);
+    } else {
+        r.hdr = ld_u32x4(bp);
+        r.v0  = ld_u32(bp + 16 + 16 * bq8_off + 4 * col);
+        r.v1  = ld_u32(bp + 32 + 16 * bq8_off + 4 * col);
+    }
     return r;
 }
 
@@ -543,16 +621,25 @@ struct RawLaneQ5K {
     uint32_t vl0, vl1;
 };
 
+template <bool NT = true>
 static __device__ __forceinline__ RawLaneQ5K load_q5k_lane(const uint8_t * row_ptr, int kbx, int sub) {
     const uint8_t * bp = row_ptr + (size_t) kbx * sizeof(block_q5_K);
     const int bq8_off  = 2 * (sub >> 2);
     const int col      = sub & 3;
     RawLaneQ5K r;
-    r.hdr = ld_u32x4(bp);
-    r.vh0 = ld_u32(bp + 16 + 4 * col);
-    r.vh1 = ld_u32(bp + 32 + 4 * col);
-    r.vl0 = ld_u32(bp + 48 + 16 * bq8_off + 4 * col);
-    r.vl1 = ld_u32(bp + 64 + 16 * bq8_off + 4 * col);
+    if constexpr (NT) {
+        r.hdr = ld_nt_u32x4(bp);
+        r.vh0 = ld_nt_u32(bp + 16 + 4 * col);
+        r.vh1 = ld_nt_u32(bp + 32 + 4 * col);
+        r.vl0 = ld_nt_u32(bp + 48 + 16 * bq8_off + 4 * col);
+        r.vl1 = ld_nt_u32(bp + 64 + 16 * bq8_off + 4 * col);
+    } else {
+        r.hdr = ld_u32x4(bp);
+        r.vh0 = ld_u32(bp + 16 + 4 * col);
+        r.vh1 = ld_u32(bp + 32 + 4 * col);
+        r.vl0 = ld_u32(bp + 48 + 16 * bq8_off + 4 * col);
+        r.vl1 = ld_u32(bp + 64 + 16 * bq8_off + 4 * col);
+    }
     return r;
 }
 
@@ -614,11 +701,17 @@ struct RawYIQ4XS {
     half d8;
 };
 
+template <bool NT = true>
 static __device__ __forceinline__ RawLaneIQ4XS load_iq4xs_lane(const uint8_t * row_ptr, int kbx, int sub16) {
     const uint8_t * bp = row_ptr + (size_t) kbx * sizeof(block_iq4_xs);
     RawLaneIQ4XS r;
-    r.hdr = ld_u32x2(bp);
-    r.q01 = ld_u32x2(bp + 8 + 8 * sub16);
+    if constexpr (NT) {
+        r.hdr = ld_nt_u32x2(bp);
+        r.q01 = ld_nt_u32x2(bp + 8 + 8 * sub16);
+    } else {
+        r.hdr = ld_u32x2(bp);
+        r.q01 = ld_u32x2(bp + 8 + 8 * sub16);
+    }
     return r;
 }
 
@@ -674,19 +767,31 @@ struct RawYQ6K {
     uint32_t d8_packed;
 };
 
+template <bool NT = true>
 static __device__ __forceinline__ RawLaneQ6K load_q6k_lane(const uint8_t * row_ptr, int kbx, int sub) {
     const block_q6_K * bq = reinterpret_cast<const block_q6_K *>(row_ptr) + kbx;
     const int iqs    = 2 * sub;
     const int qh_idx = 8 * (iqs / 16) + (iqs % 8);
     const int sc_off = 8 * (iqs / 16) + ((iqs % 16) / 4);
     RawLaneQ6K r;
-    r.vl0 = get_int_b2(bq->ql, iqs + 0);
-    r.vl1 = get_int_b2(bq->ql, iqs + 1);
-    r.vh0 = get_int_b2(bq->qh, qh_idx + 0);
-    r.vh1 = get_int_b2(bq->qh, qh_idx + 1);
-    r.sc0 = bq->scales[sc_off + 0];
-    r.sc1 = bq->scales[sc_off + 4];
-    r.d   = bq->d;
+    if constexpr (NT) {
+        r.vl0 = static_cast<int>(ld_nt_u32_unaligned(bq->ql + 4 * (iqs + 0)));
+        r.vl1 = static_cast<int>(ld_nt_u32_unaligned(bq->ql + 4 * (iqs + 1)));
+        r.vh0 = static_cast<int>(ld_nt_u32_unaligned(bq->qh + 4 * (qh_idx + 0)));
+        r.vh1 = static_cast<int>(ld_nt_u32_unaligned(bq->qh + 4 * (qh_idx + 1)));
+        r.sc0 = static_cast<int8_t>(ld_nt_u8(&bq->scales[sc_off + 0]));
+        r.sc1 = static_cast<int8_t>(ld_nt_u8(&bq->scales[sc_off + 4]));
+        const uint16_t db = ld_nt_u16_unaligned(&bq->d);
+        __builtin_memcpy(&r.d, &db, 2);
+    } else {
+        r.vl0 = get_int_b2(bq->ql, iqs + 0);
+        r.vl1 = get_int_b2(bq->ql, iqs + 1);
+        r.vh0 = get_int_b2(bq->qh, qh_idx + 0);
+        r.vh1 = get_int_b2(bq->qh, qh_idx + 1);
+        r.sc0 = bq->scales[sc_off + 0];
+        r.sc1 = bq->scales[sc_off + 4];
+        r.d   = bq->d;
+    }
     return r;
 }
 
@@ -1042,11 +1147,11 @@ static __global__ void moe_gate_up_swiglu_4w_swpipe_k(
     auto load_w = [&](const uint8_t * ptr, int kp) __attribute__((always_inline)) {
         const int kbx = 2 * kp + half_id;
         if constexpr (type_gu == GGML_TYPE_Q4_K) {
-            return load_q4k_lane(ptr, kbx, sub);
+            return load_q4k_lane<false>(ptr, kbx, sub);
         } else if constexpr (type_gu == GGML_TYPE_Q5_K) {
-            return load_q5k_lane(ptr, kbx, sub);
+            return load_q5k_lane<false>(ptr, kbx, sub);
         } else {
-            return load_iq4xs_lane(ptr, kbx, sub);
+            return load_iq4xs_lane<false>(ptr, kbx, sub);
         }
     };
 
@@ -1095,6 +1200,8 @@ static __global__ void moe_gate_up_swiglu_4w_swpipe_k(
     float acc_u[MAX_T] = {0.0f};
 
     // 8-Stage Gate <-> Up Ping-Pong Software Pipeline (low VGPRs -> 64 waves/WGP!)
+    // Kept single-path TEMPORAL: preserves HotExpertArena AND dynamic token-to-token
+    // active-expert locality in 32 MiB MALL (zero spills across MAX_T=1..8).
     RawWT rg_cur = load_w(gp, 0);
     RawYT y_cur[MAX_T];
     load_y_all(0, y_cur);
@@ -1887,17 +1994,268 @@ static __global__ void dense_q4_4w_swpipe_k(
     const uint8_t * up_row = w_up + (size_t) row * row_bytes;
     const uint8_t * g_row  = HAS_GATE ? (w_gate + (size_t) row * row_bytes) : nullptr;
 
+    float acc_u[MAX_T] = {0.0f};
+    float acc_g[MAX_T] = {0.0f};
+
+    if constexpr (HAS_GATE) {
+        // Gate <-> Up Ping-Pong SW-Pipeline: halves live weight VGPRs (168 -> ~88 VGPR at M=3 -> 16w/SIMD!)
+        auto load_y_it = [&](int it, RawYQ4<VDR> (&yv)[MAX_T]) __attribute__((always_inline)) {
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                const int safe_t = EXACT_T ? t : min(t, T - 1);
+                yv[t] = load_y_q4_lane<VDR>(y_q8_1 + safe_t * nblk_y + it * blks_per_step, lane);
+            }
+        };
+        auto accum_one = [&](const RawLaneQ4<VDR> & rw, const RawYQ4<VDR> (&yv)[MAX_T], float (&acc)[MAX_T]) __attribute__((always_inline)) {
+            const UnpackedQ4<VDR> wu = unpack_q4_lane<QTYPE, VDR>(rw);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (EXACT_T || t < T) {
+                    acc[t] += dot_q4_reg<QTYPE, VDR>(wu, yv[t]);
+                }
+            }
+        };
+
+        RawLaneQ4<VDR> u_cur = load_q4_lane<QTYPE, VDR>(up_row, 0, lane);
+        RawYQ4<VDR>    y_cur[MAX_T];
+        load_y_it(0, y_cur);
+
+        if (n_chunks == 4) {
+#pragma unroll
+            for (int it = 0; it < 3; ++it) {
+                RawLaneQ4<VDR> g_cur = load_q4_lane<QTYPE, VDR>(g_row, it, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_one(u_cur, y_cur, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
+
+                RawLaneQ4<VDR> u_nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                RawYQ4<VDR>    y_nxt[MAX_T];
+                load_y_it(it + 1, y_nxt);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_one(g_cur, y_cur, acc_g);
+                __builtin_amdgcn_sched_barrier(0);
+
+                u_cur = u_nxt;
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    y_cur[t] = y_nxt[t];
+                }
+            }
+            RawLaneQ4<VDR> g_last = load_q4_lane<QTYPE, VDR>(g_row, 3, lane);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_one(u_cur, y_cur, acc_u);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_one(g_last, y_cur, acc_g);
+        } else {
+#pragma unroll 2
+            for (int it = 0; it < n_chunks - 1; ++it) {
+                RawLaneQ4<VDR> g_cur = load_q4_lane<QTYPE, VDR>(g_row, it, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_one(u_cur, y_cur, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
+
+                RawLaneQ4<VDR> u_nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                RawYQ4<VDR>    y_nxt[MAX_T];
+                load_y_it(it + 1, y_nxt);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_one(g_cur, y_cur, acc_g);
+                __builtin_amdgcn_sched_barrier(0);
+
+                u_cur = u_nxt;
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    y_cur[t] = y_nxt[t];
+                }
+            }
+            RawLaneQ4<VDR> g_last = load_q4_lane<QTYPE, VDR>(g_row, n_chunks - 1, lane);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_one(u_cur, y_cur, acc_u);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_one(g_last, y_cur, acc_g);
+        }
+    } else {
+        struct StepPack {
+            RawLaneQ4<VDR> u;
+            RawYQ4<VDR>    y[MAX_T];
+        };
+
+        auto load_it = [&](int it) __attribute__((always_inline)) {
+            StepPack s;
+            s.u = load_q4_lane<QTYPE, VDR>(up_row, it, lane);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                const int safe_t = EXACT_T ? t : min(t, T - 1);
+                s.y[t] = load_y_q4_lane<VDR>(y_q8_1 + safe_t * nblk_y + it * blks_per_step, lane);
+            }
+            return s;
+        };
+
+        auto compute_it = [&](const StepPack & s) __attribute__((always_inline)) {
+            const UnpackedQ4<VDR> uw = unpack_q4_lane<QTYPE, VDR>(s.u);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (EXACT_T || t < T) {
+                    acc_u[t] += dot_q4_reg<QTYPE, VDR>(uw, s.y[t]);
+                }
+            }
+        };
+
+        StepPack cur = load_it(0);
+        if (n_chunks == 1) {
+            compute_it(cur);
+        } else if (n_chunks == 4) {
+#pragma unroll
+            for (int it = 0; it < 3; ++it) {
+                StepPack nxt = load_it(it + 1);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_it(cur);
+                __builtin_amdgcn_sched_barrier(0);
+                cur = nxt;
+            }
+            compute_it(cur);
+        } else if (n_chunks == 8) {
+#pragma unroll
+            for (int it = 0; it < 7; ++it) {
+                StepPack nxt = load_it(it + 1);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_it(cur);
+                __builtin_amdgcn_sched_barrier(0);
+                cur = nxt;
+            }
+            compute_it(cur);
+        } else {
+#pragma unroll 4
+            for (int it = 0; it < n_chunks - 1; ++it) {
+                StepPack nxt = load_it(it + 1);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_it(cur);
+                __builtin_amdgcn_sched_barrier(0);
+                cur = nxt;
+            }
+            compute_it(cur);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (EXACT_T || t < T) {
+            float res = w32_sum(acc_u[t]);
+            if constexpr (HAS_GATE) {
+                res *= fast_silu_f32(w32_sum(acc_g[t]));
+            }
+            if (lane == 0) {
+                dst[(size_t) t * stride_col_dst + row] = res * out_scale;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, w_gate, y_q8_1, dst, K, N, T, row_bytes, stride_col_dst, out_scale);
+#endif
+}
+
+// 2-Row-per-Wave SW-Pipelined Q4 GEMV for K == 512 (e.g. shexp_down, 40 calls/step):
+// Overlaps Row 1 DRAM NT fetch with Row 0 LUT unpack + sudot4 and doubles contiguous burst (272B -> 544B/wave).
+template <ggml_type QTYPE, int MAX_T, bool EXACT_T>
+__launch_bounds__(128)
+static __global__ void dense_q4_4w2r_k512_swpipe_k(
+        const uint8_t * __restrict__ w_up,
+        const block_q8_1 * __restrict__ y_q8_1,
+        float * __restrict__ dst,
+        const int32_t N,
+        const int32_t T,
+        const size_t row_bytes,
+        const size_t stride_col_dst,
+        const float out_scale) {
+#if GFX1151_SWPIPE_DEV
+    const int row0 = (blockIdx.x * 4 + threadIdx.y) * 2;
+    if (row0 >= N) {
+        return;
+    }
+    const bool has_r1  = (row0 + 1 < N);
+    const int  safe_r1 = has_r1 ? (row0 + 1) : row0;
+    const int  lane    = threadIdx.x;
+    constexpr int nblk_y = 16; // 512 / 32
+
+    const uint8_t * rp0 = w_up + (size_t) row0    * row_bytes;
+    const uint8_t * rp1 = w_up + (size_t) safe_r1 * row_bytes;
+
+    const RawLaneQ4<2> w0 = load_q4_lane<QTYPE, 2>(rp0, 0, lane);
+    RawYQ4<2> yv[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        const int safe_t = EXACT_T ? t : min(t, T - 1);
+        yv[t] = load_y_q4_lane<2>(y_q8_1 + safe_t * nblk_y, lane);
+    }
+    const RawLaneQ4<2> w1 = load_q4_lane<QTYPE, 2>(rp1, 0, lane);
+    __builtin_amdgcn_sched_barrier(0);
+
+    const UnpackedQ4<2> u0 = unpack_q4_lane<QTYPE, 2>(w0);
+    float acc0[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        acc0[t] = (EXACT_T || t < T) ? dot_q4_reg<QTYPE, 2>(u0, yv[t]) : 0.0f;
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+    const UnpackedQ4<2> u1 = unpack_q4_lane<QTYPE, 2>(w1);
+    float acc1[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        acc1[t] = (EXACT_T || t < T) ? dot_q4_reg<QTYPE, 2>(u1, yv[t]) : 0.0f;
+    }
+
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (EXACT_T || t < T) {
+            const float s0 = w32_sum(acc0[t]) * out_scale;
+            const float s1 = w32_sum(acc1[t]) * out_scale;
+            if (lane == 0) {
+                dst[(size_t) t * stride_col_dst + row0] = s0;
+                if (has_r1) {
+                    dst[(size_t) t * stride_col_dst + row0 + 1] = s1;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, y_q8_1, dst, N, T, row_bytes, stride_col_dst, out_scale);
+#endif
+}
+
+// Sparse-row 4-wave NT SW-pipelined Q4 GEMV (GGML_OP_MUL_MAT_ROWS, e.g. MTP FlashHead Stage 2):
+// evaluates only ids[0..n_ids-1] rows of MXFP4/Q4 shadow output.weight (half DRAM vs Q8_0!).
+template <ggml_type QTYPE, int VDR, int MAX_T, bool EXACT_T>
+__launch_bounds__(128)
+static __global__ void dense_q4_rows_4w_swpipe_k(
+        const uint8_t * __restrict__ w_up,
+        const block_q8_1 * __restrict__ y_q8_1,
+        const int32_t * __restrict__ row_ids,
+        float * __restrict__ dst,
+        const int32_t K,
+        const int32_t n_ids,
+        const int32_t T,
+        const size_t row_bytes,
+        const size_t stride_col_dst) {
+#if GFX1151_SWPIPE_DEV
+    const int idx = blockIdx.x * 4 + threadIdx.y;
+    if (idx >= n_ids) {
+        return;
+    }
+    const int row = row_ids[idx];
+    constexpr int blks_per_step = (VDR == 2) ? 16 : 8;
+    const int lane     = threadIdx.x;
+    const int nblk_y   = K / 32;
+    const int n_chunks = K / (VDR * 256);
+
+    const uint8_t * up_row = w_up + (size_t) row * row_bytes;
+
     struct StepPack {
-        RawLaneQ4<VDR> u, g;
+        RawLaneQ4<VDR> u;
         RawYQ4<VDR>    y[MAX_T];
     };
-
     auto load_it = [&](int it) __attribute__((always_inline)) {
         StepPack s;
-        s.u = load_q4_lane<QTYPE, VDR>(up_row, it, lane);
-        if constexpr (HAS_GATE) {
-            s.g = load_q4_lane<QTYPE, VDR>(g_row, it, lane);
-        }
+        s.u = load_q4_lane<QTYPE, VDR, true>(up_row, it, lane);
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             const int safe_t = EXACT_T ? t : min(t, T - 1);
@@ -1905,43 +2263,21 @@ static __global__ void dense_q4_4w_swpipe_k(
         }
         return s;
     };
-
     float acc_u[MAX_T] = {0.0f};
-    float acc_g[MAX_T] = {0.0f};
-
     auto compute_it = [&](const StepPack & s) __attribute__((always_inline)) {
         const UnpackedQ4<VDR> uw = unpack_q4_lane<QTYPE, VDR>(s.u);
-        UnpackedQ4<VDR> gw;
-        if constexpr (HAS_GATE) {
-            gw = unpack_q4_lane<QTYPE, VDR>(s.g);
-        }
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             if (EXACT_T || t < T) {
                 acc_u[t] += dot_q4_reg<QTYPE, VDR>(uw, s.y[t]);
-                if constexpr (HAS_GATE) {
-                    acc_g[t] += dot_q4_reg<QTYPE, VDR>(gw, s.y[t]);
-                }
             }
         }
     };
 
     StepPack cur = load_it(0);
-    if (n_chunks == 1) {
-        compute_it(cur);
-    } else if (n_chunks == 4) {
+    if (n_chunks == 4) {
 #pragma unroll
         for (int it = 0; it < 3; ++it) {
-            StepPack nxt = load_it(it + 1);
-            __builtin_amdgcn_sched_barrier(0);
-            compute_it(cur);
-            __builtin_amdgcn_sched_barrier(0);
-            cur = nxt;
-        }
-        compute_it(cur);
-    } else if (n_chunks == 8) {
-#pragma unroll
-        for (int it = 0; it < 7; ++it) {
             StepPack nxt = load_it(it + 1);
             __builtin_amdgcn_sched_barrier(0);
             compute_it(cur);
@@ -1964,17 +2300,14 @@ static __global__ void dense_q4_4w_swpipe_k(
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
         if (EXACT_T || t < T) {
-            float res = w32_sum(acc_u[t]);
-            if constexpr (HAS_GATE) {
-                res *= fast_silu_f32(w32_sum(acc_g[t]));
-            }
+            const float res = w32_sum(acc_u[t]);
             if (lane == 0) {
-                dst[(size_t) t * stride_col_dst + row] = res * out_scale;
+                dst[(size_t) t * stride_col_dst + idx] = res;
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(w_up, w_gate, y_q8_1, dst, K, N, T, row_bytes, stride_col_dst, out_scale);
+    GGML_UNUSED_VARS(w_up, y_q8_1, row_ids, dst, K, n_ids, T, row_bytes, stride_col_dst);
 #endif
 }
 
@@ -2364,6 +2697,11 @@ static __global__ void dense_k256_inline_8r_swpipe_k(
 #endif
 }
 
+// Roofline-optimal HC Up-Projection + Gated Stream Mix (K=256, 80 calls/step):
+// - 512 CTAs x 4 independent waves = 2,048 waves (LDS=0, s_barrier=0 -> 64 waves/WGP, >278 KiB MLP!)
+// - Upfront 4-stream NT weight burst (w0..w3 issued back-to-back -> 4x MLP per wave!)
+// - Register-resident quantize_k256 with single-instruction hardware fast_silu_f32 (v_exp_f32)
+//   executes completely overlapped with the 4-stream DRAM flight (~797 cycles)!
 template <ggml_type QTYPE, bool APPLY_SILU, int MAX_T, bool EXACT_T>
 __launch_bounds__(128)
 static __global__ void hc_up_pre_gated_swpipe_k(
@@ -2389,9 +2727,9 @@ static __global__ void hc_up_pre_gated_swpipe_k(
     auto load_rc = [&](int c) __attribute__((always_inline)) {
         const uint8_t * rp = w_up + (size_t) (c * n_embd + e) * row_bytes;
         if constexpr (QTYPE == GGML_TYPE_Q8_0) {
-            return load_q8_0_lane(rp, 0, lane);
+            return load_q8_0_lane<true>(rp, 0, lane);
         } else {
-            return load_q4_lane<QTYPE, 1>(rp, 0, lane);
+            return load_q4_lane<QTYPE, 1, true>(rp, 0, lane);
         }
     };
 
@@ -2456,10 +2794,10 @@ static __global__ void hc_up_pre_gated_swpipe_k(
                 const float x1 = xb[sx1];
                 const float x2 = xb[2 * sx1];
                 const float x3 = xb[3 * sx1];
-                const float g0 = 1.0f / (1.0f + expf(-gate_val[0][t]));
-                const float g1 = 1.0f / (1.0f + expf(-gate_val[1][t]));
-                const float g2 = 1.0f / (1.0f + expf(-gate_val[2][t]));
-                const float g3 = 1.0f / (1.0f + expf(-gate_val[3][t]));
+                const float g0 = fast_sigmoid_f32(gate_val[0][t]);
+                const float g1 = fast_sigmoid_f32(gate_val[1][t]);
+                const float g2 = fast_sigmoid_f32(gate_val[2][t]);
+                const float g3 = fast_sigmoid_f32(gate_val[3][t]);
                 dst[(size_t) t * sd1 + e] = scale * fmaf(x0, g0, fmaf(x1, g1, fmaf(x2, g2, x3 * g3)));
             }
         }
@@ -2503,20 +2841,20 @@ static __global__ void dense_f32_nr_4w_k(
         }
     }
 
-    for (int it = 0; it < n_chunks; ++it) {
+    auto load_f32_chunk = [&](int it, float4 (&wv)[ROWS_PER_WAVE], float4 (&xv)[MAX_T]) __attribute__((always_inline)) {
         const size_t off_b = ((size_t) it * 32 + lane) * 16;
-        float4 wv[ROWS_PER_WAVE];
 #pragma unroll
         for (int r = 0; r < ROWS_PER_WAVE; ++r) {
             const int rr = min(row0 + r, N - 1);
-            wv[r] = ld_f4(w_ptr + (size_t) rr * row_bytes + off_b);
+            wv[r] = ld_nt_f4(w_ptr + (size_t) rr * row_bytes + off_b);
         }
-        float4 xv[MAX_T];
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             const int safe_t = EXACT_T ? t : min(t, T - 1);
             xv[t] = ld_f4(x_f32 + (size_t) safe_t * stride_col_x + (size_t) it * 128 + lane * 4);
         }
+    };
+    auto comp_f32_chunk = [&](const float4 (&wv)[ROWS_PER_WAVE], const float4 (&xv)[MAX_T]) __attribute__((always_inline)) {
 #pragma unroll
         for (int r = 0; r < ROWS_PER_WAVE; ++r) {
 #pragma unroll
@@ -2526,6 +2864,24 @@ static __global__ void dense_f32_nr_4w_k(
                 }
             }
         }
+    };
+
+    if (n_chunks > 0) {
+        float4 wv_cur[ROWS_PER_WAVE], xv_cur[MAX_T];
+        load_f32_chunk(0, wv_cur, xv_cur);
+#pragma unroll 4
+        for (int it = 0; it < n_chunks - 1; ++it) {
+            float4 wv_nxt[ROWS_PER_WAVE], xv_nxt[MAX_T];
+            load_f32_chunk(it + 1, wv_nxt, xv_nxt);
+            __builtin_amdgcn_sched_barrier(0);
+            comp_f32_chunk(wv_cur, xv_cur);
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WAVE; ++r) wv_cur[r] = wv_nxt[r];
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) xv_cur[t] = xv_nxt[t];
+        }
+        comp_f32_chunk(wv_cur, xv_cur);
     }
 
 #pragma unroll
@@ -2582,20 +2938,21 @@ static __global__ void dense_f32_nr_splitk_k(
         }
     }
 
-    for (int i4 = tid; i4 < K4; i4 += step) {
+    // 2-Stage NT float4 SW-Pipeline for MoE Router GEMV (F32): overlaps DRAM latency & protects 32 MiB MALL!
+    auto load_split_i4 = [&](int i4, float4 (&wv)[ROWS_PER_BLK], float4 (&xv)[MAX_T]) __attribute__((always_inline)) {
         const size_t off_b = (size_t) i4 * 16;
-        float4 wv[ROWS_PER_BLK];
 #pragma unroll
         for (int r = 0; r < ROWS_PER_BLK; ++r) {
             const int rr = min(row0 + r, N - 1);
-            wv[r] = ld_f4(w_ptr + (size_t) rr * row_bytes + off_b);
+            wv[r] = ld_nt_f4(w_ptr + (size_t) rr * row_bytes + off_b);
         }
-        float4 xv[MAX_T];
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             const int safe_t = EXACT_T ? t : min(t, T - 1);
             xv[t] = ld_f4(x_f32 + (size_t) safe_t * stride_col_x + (size_t) i4 * 4);
         }
+    };
+    auto comp_split_i4 = [&](const float4 (&wv)[ROWS_PER_BLK], const float4 (&xv)[MAX_T]) __attribute__((always_inline)) {
 #pragma unroll
         for (int r = 0; r < ROWS_PER_BLK; ++r) {
 #pragma unroll
@@ -2605,6 +2962,23 @@ static __global__ void dense_f32_nr_splitk_k(
                 }
             }
         }
+    };
+
+    if (tid < K4) {
+        float4 wv_cur[ROWS_PER_BLK], xv_cur[MAX_T];
+        load_split_i4(tid, wv_cur, xv_cur);
+        for (int i4 = tid + step; i4 < K4; i4 += step) {
+            float4 wv_nxt[ROWS_PER_BLK], xv_nxt[MAX_T];
+            load_split_i4(i4, wv_nxt, xv_nxt);
+            __builtin_amdgcn_sched_barrier(0);
+            comp_split_i4(wv_cur, xv_cur);
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_BLK; ++r) wv_cur[r] = wv_nxt[r];
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) xv_cur[t] = xv_nxt[t];
+        }
+        comp_split_i4(wv_cur, xv_cur);
     }
 
 #pragma unroll
@@ -2672,7 +3046,7 @@ static __global__ void dense_bf16_4w_swpipe_k(
     };
     auto load_it = [&](int it) __attribute__((always_inline)) {
         StepPack s;
-        s.w = ld_u32x4(w_row + ((size_t) it * 32 + lane) * 16);
+        s.w = ld_nt_u32x4(w_row + ((size_t) it * 32 + lane) * 16);
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             const int safe_t = EXACT_T ? t : min(t, T - 1);
@@ -2758,7 +3132,7 @@ static __global__ void dense_bf16_splitk_swpipe_k(
         };
         auto load_k = [&](int k_idx) __attribute__((always_inline)) {
             StepPack s;
-            s.w = ld_u32x4(w_row + ((size_t) k_idx * 32 + lane) * 16);
+            s.w = ld_nt_u32x4(w_row + ((size_t) k_idx * 32 + lane) * 16);
 #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 const int safe_t = EXACT_T ? t : min(t, T - 1);
@@ -2902,7 +3276,7 @@ static __global__ void __launch_bounds__(256) shexp_gate_mul_add_k(
                 for (int w = 0; w < 8; ++w) {
                     sum += s_part[w][t];
                 }
-                s_gate[t] = 1.0f / (1.0f + expf(-sum));
+                s_gate[t] = fast_sigmoid_f32(sum);
             }
         }
     }
@@ -2926,6 +3300,101 @@ static __global__ void __launch_bounds__(256) shexp_gate_mul_add_k(
     }
 #else
     GGML_UNUSED_VARS(gate_w, x_f32, shexp_out, moe_out, dst, K4, T, stride_x4, stride_sh4, stride_m4, stride_d4);
+#endif
+}
+
+// Fused DSV4_HC_POST (hc=4, identity comb) + RMSNorm * w_norm + inline Q8_1 into ycache for Decode (ne0=2048):
+// 1 block of 512 threads per (hc_stream s=0..3, token t=0..T-1) -> eliminates 80 HC_POST launches/step!
+template <bool gated, bool w_has_hc>
+static __global__ void __launch_bounds__(512) dsv4_hc_post_rms_norm_q8_1_2048_k(
+        const float4 * __restrict__ x,
+        const float4 * __restrict__ residual,
+        const float  * __restrict__ post,
+        const float4 * __restrict__ w_norm,
+        float4       * __restrict__ dst_post,
+        float4       * __restrict__ dst_norm,
+        block_q8_1   * __restrict__ dst_q8_1,
+        const int64_t sx1_v4,
+        const int64_t sr1_v4,
+        const int64_t sr2_v4,
+        const int64_t sp0,
+        const int64_t sp1,
+        const int64_t sw1_v4,
+        const int64_t sdp1_v4,
+        const int64_t sdp2_v4,
+        const int64_t sdn1_v4,
+        const int64_t sdn2_v4,
+        const float   gate_scale_in,
+        const float   gate_scale_out,
+        const float   eps) {
+#if GFX1151_SWPIPE_DEV
+    __shared__ float s_sum[16];
+    const int s       = (int) blockIdx.x; // 0..3
+    const int it      = (int) blockIdx.y; // 0..T-1
+    const int tid     = (int) threadIdx.x; // 0..511
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    float pv = post[(int64_t) s * sp0 + (int64_t) it * sp1];
+    if constexpr (gated) {
+        pv = gate_scale_out * fast_sigmoid_f32(gate_scale_in * pv);
+    }
+
+    const float4 xv = x[(int64_t) it * sx1_v4 + tid];
+    const float4 rv = residual[(int64_t) it * sr2_v4 + (int64_t) s * sr1_v4 + tid];
+    const float4 ov = make_float4(fmaf(xv.x, pv, rv.x), fmaf(xv.y, pv, rv.y), fmaf(xv.z, pv, rv.z), fmaf(xv.w, pv, rv.w));
+    dst_post[(int64_t) it * sdp2_v4 + (int64_t) s * sdp1_v4 + tid] = ov;
+
+    const float4 wv = w_has_hc ? w_norm[(int64_t) s * sw1_v4 + tid] : w_norm[tid];
+
+    float sq = fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w)));
+    sq = w32_sum(sq);
+    if (lane == 0) {
+        s_sum[warp_id] = sq;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        float tot = (lane < 16) ? s_sum[lane] : 0.0f;
+        tot = w32_sum(tot);
+        if (lane == 0) {
+            s_sum[0] = rsqrtf(tot / 2048.0f + eps);
+        }
+    }
+    __syncthreads();
+    const float inv_rms = s_sum[0];
+
+    float4 val;
+    val.x = ov.x * inv_rms * wv.x;
+    val.y = ov.y * inv_rms * wv.y;
+    val.z = ov.z * inv_rms * wv.z;
+    val.w = ov.w * inv_rms * wv.w;
+    dst_norm[(int64_t) it * sdn2_v4 + (int64_t) s * sdn1_v4 + tid] = val;
+
+    float amax = fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w)));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    const float d     = amax / 127.0f;
+    const float inv_d = (amax == 0.0f) ? 0.0f : (1.0f / d);
+    const int q0 = static_cast<int>(static_cast<int8_t>(roundf(val.x * inv_d)));
+    const int q1 = static_cast<int>(static_cast<int8_t>(roundf(val.y * inv_d)));
+    const int q2 = static_cast<int>(static_cast<int8_t>(roundf(val.z * inv_d)));
+    const int q3 = static_cast<int>(static_cast<int8_t>(roundf(val.w * inv_d)));
+    int qsum = q0 + q1 + q2 + q3;
+    qsum += __shfl_xor(qsum, 1, 32);
+    qsum += __shfl_xor(qsum, 2, 32);
+    qsum += __shfl_xor(qsum, 4, 32);
+
+    const int row = it * 4 + s;
+    block_q8_1 * yb = dst_q8_1 + (size_t) row * 64 + (tid >> 3);
+    reinterpret_cast<int32_t *>(yb->qs)[lane & 7] = pack_i8x4_swpipe(q0, q1, q2, q3);
+    if ((lane & 7) == 0) {
+        yb->ds = make_half2(__float2half(d), __float2half(d * static_cast<float>(qsum)));
+    }
+#else
+    GGML_UNUSED_VARS(x, residual, post, w_norm, dst_post, dst_norm, dst_q8_1,
+                     sx1_v4, sr1_v4, sr2_v4, sp0, sp1, sw1_v4, sdp1_v4, sdp2_v4, sdn1_v4, sdn2_v4,
+                     gate_scale_in, gate_scale_out, eps);
 #endif
 }
 
@@ -3437,7 +3906,10 @@ static void dispatch_dense_swpipe_t(
             u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
     } else if (src0_up->type == GGML_TYPE_MXFP4) {
         if ((K % 512) == 0) {
-            if (N <= 512 && K >= 4096) {
+            if (!HAS_GATE && K == 512) {
+                dense_q4_4w2r_k512_swpipe_k<GGML_TYPE_MXFP4, MAX_T, EXACT_T><<<dim3((N + 7) / 8), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, y_q8_1, d_ptr, N, T, row_bytes, stride_col_dst, out_scale);
+            } else if (N <= 512 && K >= 4096) {
                 dense_q4_splitk_swpipe_k<GGML_TYPE_MXFP4, 2, 4, HAS_GATE, MAX_T, EXACT_T><<<dim3(N), dim3(32, 4, 1), 0, stream>>>(
                     u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
             } else {
@@ -3450,7 +3922,10 @@ static void dispatch_dense_swpipe_t(
         }
     } else if (src0_up->type == GGML_TYPE_Q4_0) {
         if ((K % 512) == 0) {
-            if (N <= 512 && K >= 4096) {
+            if (!HAS_GATE && K == 512) {
+                dense_q4_4w2r_k512_swpipe_k<GGML_TYPE_Q4_0, MAX_T, EXACT_T><<<dim3((N + 7) / 8), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, y_q8_1, d_ptr, N, T, row_bytes, stride_col_dst, out_scale);
+            } else if (N <= 512 && K >= 4096) {
                 dense_q4_splitk_swpipe_k<GGML_TYPE_Q4_0, 2, 4, HAS_GATE, MAX_T, EXACT_T><<<dim3(N), dim3(32, 4, 1), 0, stream>>>(
                     u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
             } else {
@@ -3463,7 +3938,10 @@ static void dispatch_dense_swpipe_t(
         }
     } else if (src0_up->type == GGML_TYPE_IQ4_NL) {
         if ((K % 512) == 0) {
-            if (N <= 512 && K >= 4096) {
+            if (!HAS_GATE && K == 512) {
+                dense_q4_4w2r_k512_swpipe_k<GGML_TYPE_IQ4_NL, MAX_T, EXACT_T><<<dim3((N + 7) / 8), dim3(32, 4, 1), 0, stream>>>(
+                    u_ptr, y_q8_1, d_ptr, N, T, row_bytes, stride_col_dst, out_scale);
+            } else if (N <= 512 && K >= 4096) {
                 dense_q4_splitk_swpipe_k<GGML_TYPE_IQ4_NL, 2, 4, HAS_GATE, MAX_T, EXACT_T><<<dim3(N), dim3(32, 4, 1), 0, stream>>>(
                     u_ptr, g_ptr, y_q8_1, d_ptr, K, N, T, row_bytes, stride_col_dst, out_scale);
             } else {
@@ -3696,9 +4174,6 @@ static void launch_moe_gu_and_down_t(
     const int32_t N_inter = static_cast<int32_t>(w_up->ne[1]);
     const int32_t max_u   = n_exp_used * T;
 
-    const dim3 gu_grid((N_inter + 3) / 4, max_u, 1);
-    const dim3 gu_block(32, 4, 1);
-
     ggml_cuda_pool_alloc<float>      glu_dedup_f32;
     ggml_cuda_pool_alloc<block_q8_1> glu_dedup_q8_1;
     if (w_down) {
@@ -3713,6 +4188,8 @@ static void launch_moe_gu_and_down_t(
     const uint8_t * down_pf_ptr = w_down ? static_cast<const uint8_t *>(w_down->data) : nullptr;
     const size_t    down_exp_b  = w_down ? w_down->nb[2] : 0;
 
+    const dim3 gu_grid((N_inter + 3) / 4, max_u, 1);
+    const dim3 gu_block(32, 4, 1);
     if (w_up->type == GGML_TYPE_Q4_K) {
         moe_gate_up_swiglu_4w_swpipe_k<GGML_TYPE_Q4_K, MAX_T, EXACT_T><<<gu_grid, gu_block, 0, stream>>>(
             static_cast<const uint8_t *>(w_gate->data), static_cast<const uint8_t *>(w_up->data),
@@ -4140,6 +4617,215 @@ bool ggml_cuda_gfx1151_swpipe_rms_norm_mul_q8_1(
     return true;
 #else
     GGML_UNUSED_VARS(ctx, rms_node, mul_node, next_k, next_t);
+    return false;
+#endif
+}
+
+bool ggml_cuda_gfx1151_swpipe_dsv4_hc_post_rms_norm_q8_1(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst_post,
+        const ggml_tensor * rms_node,
+        const ggml_tensor * w_norm,
+        ggml_tensor * dst_norm,
+        const ggml_tensor * gate_scale_in,
+        const ggml_tensor * gate_scale_out) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_gfx1151_swpipe_enabled() || ctx.curr_stream_no != 0) {
+        return false;
+    }
+    const ggml_tensor * x        = dst_post->src[0];
+    const ggml_tensor * residual = dst_post->src[1];
+    const ggml_tensor * comb     = dst_post->src[3];
+    if (comb != nullptr) {
+        return false;
+    }
+    const bool          gated = gate_scale_in != nullptr;
+    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst_post->src[2];
+    if (!x || !residual || !post || !rms_node || !w_norm || !dst_norm) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        w_norm->type != GGML_TYPE_F32 || dst_post->type != GGML_TYPE_F32 || dst_norm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t hc       = residual->ne[1];
+    if (n_embd != 2048 || hc != 4 || n_tokens < 1 || n_tokens > 8) {
+        return false;
+    }
+    if (dst_post->ne[0] != n_embd || dst_post->ne[1] != hc || dst_post->ne[2] != n_tokens ||
+        dst_norm->ne[0] != n_embd || dst_norm->ne[1] != hc || dst_norm->ne[2] != n_tokens ||
+        w_norm->ne[0] != n_embd || (w_norm->ne[1] != 1 && w_norm->ne[1] != hc) ||
+        w_norm->ne[2] != 1 || w_norm->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst_norm)) {
+        return false;
+    }
+    const bool w_has_hc = (w_norm->ne[1] == hc);
+    const int64_t sx0  = x->nb[0] / sizeof(float),        sx1  = x->nb[1] / sizeof(float);
+    const int64_t sr0  = residual->nb[0] / sizeof(float), sr1  = residual->nb[1] / sizeof(float), sr2  = residual->nb[2] / sizeof(float);
+    const int64_t sp0  = post->nb[0] / sizeof(float),     sp1  = post->nb[1] / sizeof(float);
+    const int64_t sw0  = w_norm->nb[0] / sizeof(float),   sw1  = w_norm->nb[1] / sizeof(float);
+    const int64_t sdp0 = dst_post->nb[0] / sizeof(float), sdp1 = dst_post->nb[1] / sizeof(float), sdp2 = dst_post->nb[2] / sizeof(float);
+    const int64_t sdn0 = dst_norm->nb[0] / sizeof(float), sdn1 = dst_norm->nb[1] / sizeof(float), sdn2 = dst_norm->nb[2] / sizeof(float);
+    if (sx0 != 1 || sr0 != 1 || sw0 != 1 || sdp0 != 1 || sdn0 != 1 ||
+        (sx1 & 3) != 0 || (sr1 & 3) != 0 || (sr2 & 3) != 0 || (w_has_hc && (sw1 & 3) != 0) ||
+        (sdp1 & 3) != 0 || (sdp2 & 3) != 0 || (sdn1 & 3) != 0 || (sdn2 & 3) != 0 ||
+        ((uintptr_t) x->data & 15U) != 0U || ((uintptr_t) residual->data & 15U) != 0U ||
+        ((uintptr_t) w_norm->data & 15U) != 0U || ((uintptr_t) dst_post->data & 15U) != 0U ||
+        ((uintptr_t) dst_norm->data & 15U) != 0U) {
+        return false;
+    }
+
+    const int32_t next_k = 8192;
+    const int32_t next_t = static_cast<int32_t>(n_tokens);
+    const size_t  nblk_need = (size_t) next_t * (next_k / 32);
+    auto & yc = swpipe1151::get_ycache(ctx);
+    block_q8_1 * cbuf = swpipe1151::ensure_ycache_buf(yc, ctx.device, nblk_need, ctx.stream());
+    if (cbuf == nullptr) {
+        return false;
+    }
+
+    const float gate_in  = (gated && gate_scale_in->op == GGML_OP_SCALE) ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+    float eps = 0.0f;
+    std::memcpy(&eps, rms_node->op_params, sizeof(float));
+
+    auto k = gated
+        ? (w_has_hc ? swpipe1151::dsv4_hc_post_rms_norm_q8_1_2048_k<true,  true>
+                    : swpipe1151::dsv4_hc_post_rms_norm_q8_1_2048_k<true,  false>)
+        : (w_has_hc ? swpipe1151::dsv4_hc_post_rms_norm_q8_1_2048_k<false, true>
+                    : swpipe1151::dsv4_hc_post_rms_norm_q8_1_2048_k<false, false>);
+    k<<<dim3(4, static_cast<unsigned>(n_tokens), 1), dim3(512), 0, ctx.stream()>>>(
+        reinterpret_cast<const float4 *>(x->data),
+        reinterpret_cast<const float4 *>(residual->data),
+        static_cast<const float *>(post->data),
+        reinterpret_cast<const float4 *>(w_norm->data),
+        reinterpret_cast<float4 *>(dst_post->data),
+        reinterpret_cast<float4 *>(dst_norm->data),
+        cbuf,
+        sx1 >> 2, sr1 >> 2, sr2 >> 2,
+        sp0, sp1, w_has_hc ? (sw1 >> 2) : 0,
+        sdp1 >> 2, sdp2 >> 2, sdn1 >> 2, sdn2 >> 2,
+        gate_in, gate_out, eps);
+
+    yc.valid        = true;
+    yc.gen++;
+    yc.src_lo       = reinterpret_cast<uintptr_t>(dst_norm->data);
+    yc.src_hi       = yc.src_lo + ggml_nbytes(dst_norm);
+    yc.src_type     = GGML_TYPE_F32;
+    yc.K            = next_k;
+    yc.T            = next_t;
+    yc.stride_col_x = next_k;
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, dst_post, rms_node, w_norm, dst_norm, gate_scale_in, gate_scale_out);
+    return false;
+#endif
+}
+
+bool ggml_cuda_gfx1151_swpipe_mul_mat_rows(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_gfx1151_swpipe_enabled() || !src0 || !src1 || !ids || !dst) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids)) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    src0 = swpipe1151::resolve_decode_shadow(ctx.device, src0, stream);
+    if (src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL) {
+        return false;
+    }
+    const int64_t K     = src0->ne[0];
+    const int64_t T     = src1->ne[1];
+    const int64_t n_ids = ids->ne[0];
+    if (K < 512 || (K % 512) != 0 || T < 1 || T > 4 || n_ids <= 0 || src1->ne[0] != K || dst->ne[0] != n_ids) {
+        return false;
+    }
+    if (!swpipe1151::tensor_is_local_gpu(ctx.device, src0) || !swpipe1151::tensor_is_local_gpu(ctx.device, src1) ||
+        !swpipe1151::tensor_is_local_gpu(ctx.device, ids)  || !swpipe1151::tensor_is_local_gpu(ctx.device, dst)) {
+        return false;
+    }
+    const size_t ts0 = ggml_type_size(src0->type);
+    const size_t bs0 = ggml_blck_size(src0->type);
+    if (src0->nb[0] != ts0 || src0->nb[1] != (size_t)(K / bs0) * ts0 || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const int32_t Ki = static_cast<int32_t>(K);
+    const int32_t Ti = static_cast<int32_t>(T);
+    const size_t  nblk_need    = (size_t) Ti * (Ki / 32);
+    const int64_t stride_col_x = src1->nb[1] / sizeof(float);
+
+    ggml_cuda_pool_alloc<block_q8_1> y_pool;
+    block_q8_1 * y_ptr = nullptr;
+    if (ctx.curr_stream_no == 0) {
+        auto & yc = swpipe1151::get_ycache(ctx);
+        const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src1->data);
+        if (yc.valid && yc.src_lo == s_lo && yc.src_type == src1->type &&
+            yc.K == Ki && yc.T == Ti && yc.stride_col_x == stride_col_x) {
+            y_ptr = yc.d_buf;
+        } else if (block_q8_1 * cbuf = swpipe1151::ensure_ycache_buf(yc, ctx.device, nblk_need, stream)) {
+            y_ptr = cbuf;
+            swpipe1151::launch_quantize_y_and_dedup(src1, nullptr, y_ptr, nullptr, nullptr, nullptr, nullptr, nullptr, Ti, stream);
+            yc.valid        = true;
+            yc.gen++;
+            yc.src_lo       = s_lo;
+            yc.src_hi       = s_lo + std::max<size_t>(ggml_nbytes(src1), (size_t) Ti * src1->nb[1]);
+            yc.src_type     = src1->type;
+            yc.K            = Ki;
+            yc.T            = Ti;
+            yc.stride_col_x = stride_col_x;
+        }
+    }
+    if (y_ptr == nullptr) {
+        y_pool.alloc(ctx.pool(), nblk_need);
+        y_ptr = y_pool.get();
+        swpipe1151::launch_quantize_y_and_dedup(src1, nullptr, y_ptr, nullptr, nullptr, nullptr, nullptr, nullptr, Ti, stream);
+    }
+
+    const dim3 grid(static_cast<unsigned>((n_ids + 3) / 4), 1, 1);
+    const dim3 block(32, 4, 1);
+    const uint8_t * u_ptr = static_cast<const uint8_t *>(src0->data);
+    const int32_t * id_ptr = static_cast<const int32_t *>(ids->data);
+    float * d_ptr = static_cast<float *>(dst->data);
+    const size_t row_bytes = src0->nb[1];
+    const size_t stride_col_dst = dst->nb[1] / sizeof(float);
+
+    auto launch_type = [&](auto tag_type) {
+        constexpr ggml_type QT = decltype(tag_type)::value;
+        if (Ti == 1) {
+            swpipe1151::dense_q4_rows_4w_swpipe_k<QT, 2, 1, true><<<grid, block, 0, stream>>>(
+                u_ptr, y_ptr, id_ptr, d_ptr, Ki, static_cast<int32_t>(n_ids), 1, row_bytes, stride_col_dst);
+        } else if (Ti == 2) {
+            swpipe1151::dense_q4_rows_4w_swpipe_k<QT, 2, 2, true><<<grid, block, 0, stream>>>(
+                u_ptr, y_ptr, id_ptr, d_ptr, Ki, static_cast<int32_t>(n_ids), 2, row_bytes, stride_col_dst);
+        } else if (Ti == 3) {
+            swpipe1151::dense_q4_rows_4w_swpipe_k<QT, 2, 3, true><<<grid, block, 0, stream>>>(
+                u_ptr, y_ptr, id_ptr, d_ptr, Ki, static_cast<int32_t>(n_ids), 3, row_bytes, stride_col_dst);
+        } else {
+            swpipe1151::dense_q4_rows_4w_swpipe_k<QT, 2, 4, true><<<grid, block, 0, stream>>>(
+                u_ptr, y_ptr, id_ptr, d_ptr, Ki, static_cast<int32_t>(n_ids), 4, row_bytes, stride_col_dst);
+        }
+    };
+    if (src0->type == GGML_TYPE_MXFP4) {
+        launch_type(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{});
+    } else if (src0->type == GGML_TYPE_Q4_0) {
+        launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+    } else {
+        launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
     return false;
 #endif
 }

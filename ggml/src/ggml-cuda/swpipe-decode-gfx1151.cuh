@@ -55,6 +55,26 @@ bool ggml_cuda_gfx1151_swpipe_rms_norm_mul_q8_1(
         int32_t next_k,
         int32_t next_t);
 
+// Fused DSV4_HC_POST (hc=4, identity comb) + RMSNorm * weight + inline Q8_1 quantization directly
+// into ycache for Decode (T = 1..8, n_embd = 2048). Eliminates 80 HC_POST launches/step!
+bool ggml_cuda_gfx1151_swpipe_dsv4_hc_post_rms_norm_q8_1(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst_post,
+        const ggml_tensor * rms_node,
+        const ggml_tensor * w_norm,
+        ggml_tensor * dst_norm,
+        const ggml_tensor * gate_scale_in,
+        const ggml_tensor * gate_scale_out);
+
+// Sparse-row quantized decode matmul (GGML_OP_MUL_MAT_ROWS, e.g. MTP FlashHead Stage 2):
+// resolves MXFP4/Q4 decode shadow weights and uses NT SW-pipelined 4-wave GEMV over row_ids.
+bool ggml_cuda_gfx1151_swpipe_mul_mat_rows(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst);
+
 // Fused Hyper-Connection Up-Projection + Gated Stream Mix for decode (T = 1..8):
 //   [UNARY(SILU) ->] MUL_MAT(w_up [256, 4*n_embd], lo [256, T]) -> RESHAPE -> DSV4_HC_PRE
 // Supports Q8_0, Q4_0, MXFP4, IQ4_NL with register-resident inline q8_1 + dp4a.
