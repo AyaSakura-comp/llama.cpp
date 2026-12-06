@@ -6,11 +6,14 @@
 #include "json.h"
 #include "llama.h"
 
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -120,6 +123,7 @@ public:
         llama_token         turn_token,
         llama_token         tail_role,
         int32_t             n_slots);
+    ~server_trie_kv();
 
     static std::string compute_namespace(const common_params & params);
 
@@ -182,6 +186,17 @@ public:
     // Return the number of tokens of a file of the index (or 0)
     int32_t n_tokens_of(const std::string & filename) const;
 
+    // Remove a file of the cache folder without a wait: to remove a large file takes 0.3 ms for each MiB
+    // the file gets a name that the index does not see, then a thread removes it
+    void remove_later(const std::string & filepath);
+
+    // For a rename that replaces filepath: give the file a second name, so that the rename does not have to free it
+    // returns the second name (or ""), pass it to reap() after the rename
+    std::string hold_replaced(const std::string & filepath);
+
+    // Remove a file on the reaper thread
+    void reap(const std::string & filepath);
+
     // Enforce disk quota (evicting LRU leaves before active nodes; never evicts `keep_set`)
     std::vector<std::string> enforce_quota(const std::unordered_set<std::string> & keep_set, bool dry_run = false);
 
@@ -242,6 +257,17 @@ private:
     uint64_t stat_evict_saves   = 0;
     uint64_t stat_nodes_created = 0;
     uint64_t stat_forks         = 0;
+
+    // removes the files of remove_later()
+    struct reaper_t {
+        std::thread             thread;
+        std::mutex              mutex;
+        std::condition_variable cv;
+        std::deque<std::string> paths;
+        bool                    stop = false;
+    };
+    std::unique_ptr<reaper_t> reaper;
+    uint64_t                  n_trash = 0;
 
     void touch(const std::string & name);
     void load_state();

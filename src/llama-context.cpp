@@ -3495,12 +3495,24 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        if (abort_callback && abort_callback(abort_callback_data)) {
-            throw llama_state_abort();
+        if (abort_callback == nullptr) {
+            temp_buffer.resize(size);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+            write(temp_buffer.data(), temp_buffer.size());
+            return;
         }
-        temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        write(temp_buffer.data(), temp_buffer.size());
+        // in pieces, so that the callback can stop the save with a short delay
+        const size_t n_piece_max = 8 * 1024 * 1024;
+        for (size_t n_done = 0; n_done < size; ) {
+            if (abort_callback(abort_callback_data)) {
+                throw llama_state_abort();
+            }
+            const size_t n_piece = std::min(n_piece_max, size - n_done);
+            temp_buffer.resize(n_piece);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + n_done, n_piece);
+            write(temp_buffer.data(), n_piece);
+            n_done += n_piece;
+        }
     }
 
     size_t n_bytes() override {

@@ -1200,8 +1200,8 @@ private:
     // a request stopped the last idle save: time of the next try, the wait gets longer each time
     int64_t t_idle_save_next   = 0;
     int64_t idle_save_wait_ms  = 0;
-    // part of a file from a stopped idle save, removed at the next idle time
-    mutable std::string idle_save_tmp;
+    // set when a request stopped the idle save that runs
+    mutable bool idle_save_stopped = false;
     // time of the parts of the last slot file save: llama state, checkpoints, draft state, footer and rename
     mutable double save_part_ms[4] = { 0.0, 0.0, 0.0, 0.0 };
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -2148,11 +2148,6 @@ private:
     void idle_work() {
         if (!trie_kv || idle_save_ms < 0 || sleeping || ctx_tgt == nullptr) {
             return;
-        }
-        if (!idle_save_tmp.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(idle_save_tmp, ec);
-            idle_save_tmp.clear();
         }
         if (ggml_time_ms() < t_idle_save_next || queue_tasks.queue_tasks_deferred_size() > 0) {
             return;
@@ -3105,6 +3100,23 @@ private:
         n_written += size;
     }
 
+    // as ckpt_write_buf(), in pieces: returns false when is_stopped tells to stop
+    template <typename Buf>
+    static bool ckpt_write_buf_stop(std::ofstream & ofs, const Buf & buf, size_t & n_written, const std::function<bool()> & is_stopped) {
+        const uint64_t n = buf.size();
+        ckpt_write(ofs, &n, sizeof(n), n_written);
+        const size_t n_piece_max = 8 * 1024 * 1024;
+        for (size_t n_done = 0; n_done < n; ) {
+            if (is_stopped && is_stopped()) {
+                return false;
+            }
+            const size_t n_piece = std::min<size_t>(n_piece_max, n - n_done);
+            ckpt_write(ofs, (const char *) buf.data() + n_done, n_piece, n_written);
+            n_done += n_piece;
+        }
+        return true;
+    }
+
     template <typename Buf>
     static void ckpt_write_buf(std::ofstream & ofs, const Buf & buf, size_t & n_written) {
         const uint64_t n = buf.size();
@@ -3163,16 +3175,15 @@ private:
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : checkpoints) {
-            if (is_stopped && is_stopped()) {
-                return false;
-            }
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
+            if (!ckpt_write_buf_stop(ofs, cur.data_tgt,  n_written, is_stopped) ||
+                !ckpt_write_buf_stop(ofs, cur.data_dft,  n_written, is_stopped) ||
+                !ckpt_write_buf_stop(ofs, cur.data_spec, n_written, is_stopped)) {
+                return false;
+            }
         }
         ofs.flush();
         if (!ofs) {
@@ -3275,8 +3286,10 @@ private:
         const uint32_t version = SLOT_DRAFT_VERSION;
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
-        ckpt_write_buf(ofs, data_dft,  n_written);
-        ckpt_write_buf(ofs, data_spec, n_written);
+        if (!ckpt_write_buf_stop(ofs, data_dft,  n_written, is_stopped) ||
+            !ckpt_write_buf_stop(ofs, data_spec, n_written, is_stopped)) {
+            return false;
+        }
         ofs.flush();
         if (!ofs) {
             SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
@@ -3330,7 +3343,7 @@ private:
     }
 
     // is_leaf: the file holds one conversation, save only the checkpoints it can resume from
-    // can_abort: stop when a request waits, the part of the file that is written stays for idle_work() to remove
+    // can_abort: stop when a request waits
     bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, bool is_leaf, size_t & n_bytes_out, double & ms_out, bool can_abort = false) const {
         n_bytes_out = 0;
         ms_out      = 0.0;
@@ -3348,13 +3361,21 @@ private:
 
         const std::string tmp_path = filepath + ".tmp";
         void * abort_data = const_cast<server_queue *>(&queue_tasks);
-        // removing a large file takes time: a stopped save leaves that for later
+        idle_save_stopped = false;
         auto is_stopped = [&]() {
-            if (can_abort && idle_save_abort(abort_data)) {
-                idle_save_tmp = tmp_path;
-                return true;
+            if (can_abort && !idle_save_stopped && idle_save_abort(abort_data)) {
+                idle_save_stopped = true;
             }
-            return false;
+            return idle_save_stopped;
+        };
+        // a large file takes time to remove: a thread does it
+        auto drop_tmp = [&]() {
+            if (trie_kv) {
+                trie_kv->remove_later(tmp_path);
+            } else {
+                std::error_code ec;
+                std::filesystem::remove(tmp_path, ec);
+            }
         };
 
         int64_t t_part = t_start;
@@ -3376,10 +3397,8 @@ private:
         }
         end_part(0);
         if (nwrite == 0) {
-            if (!is_stopped()) {
-                std::error_code ec;
-                std::filesystem::remove(tmp_path, ec);
-            }
+            is_stopped();
+            drop_tmp();
             return false;
         }
         const slot_ckpt_list checkpoints = is_leaf
@@ -3389,23 +3408,14 @@ private:
         const bool ok_ckpt = save_slot_checkpoints(tmp_path, slot, checkpoints, nwrite_ckpt, is_stopped);
         end_part(1);
         if (!ok_ckpt) {
-            if (idle_save_tmp != tmp_path) {
-                std::error_code ec;
-                std::filesystem::remove(tmp_path, ec);
-            }
+            drop_tmp();
             return false;
         }
         size_t nwrite_dft = 0;
         const bool ok_dft = save_slot_draft(tmp_path, slot, nwrite_dft, is_stopped);
         end_part(2);
-        if (!ok_dft) {
-            if (idle_save_tmp != tmp_path) {
-                std::error_code ec;
-                std::filesystem::remove(tmp_path, ec);
-            }
-            return false;
-        }
-        if (is_stopped()) {
+        if (!ok_dft || is_stopped()) {
+            drop_tmp();
             return false;
         }
 
@@ -3421,8 +3431,13 @@ private:
         pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
         server_trie_kv::write_points_footer(tmp_path, pts);
 
+        // the rename frees the file that it replaces, and that takes time: a thread does it
+        const std::string replaced = trie_kv ? trie_kv->hold_replaced(filepath) : "";
         std::error_code ec;
         std::filesystem::rename(tmp_path, filepath, ec);
+        if (!replaced.empty()) {
+            trie_kv->reap(replaced);
+        }
         if (ec) {
             std::filesystem::remove(tmp_path, ec);
             return false;

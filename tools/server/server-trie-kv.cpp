@@ -221,6 +221,18 @@ server_trie_kv::server_trie_kv(
     state_path     = folder + prefix + "state.json";
     decisions_path = folder + "ltrie-kv.jsonl";
 
+    // files that a server left when it stopped during a save or before the reaper was done
+    for (const auto & dir_ent : fs::directory_iterator(folder, ec)) {
+        if (ec || !dir_ent.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string name = dir_ent.path().filename().string();
+        if (name.size() > prefix.size() + 4 && name.compare(0, prefix.size(), prefix) == 0 &&
+            (name.compare(name.size() - 4, 4, ".tmp") == 0 || name.compare(name.size() - 4, 4, ".del") == 0)) {
+            reap(dir_ent.path().string());
+        }
+    }
+
     load_state();
     refresh();
     const auto dropped = enforce_quota({});
@@ -231,6 +243,69 @@ server_trie_kv::server_trie_kv(
             files.size(), prefix.c_str(), folder.c_str(),
             (double) max_bytes / (1024.0 * 1024.0 * 1024.0),
             min_gain, split_min, root_min, (int) turn_token);
+}
+
+server_trie_kv::~server_trie_kv() {
+    if (reaper) {
+        {
+            std::lock_guard<std::mutex> lock(reaper->mutex);
+            reaper->stop = true;
+        }
+        reaper->cv.notify_all();
+        reaper->thread.join();
+    }
+}
+
+void server_trie_kv::reap(const std::string & filepath) {
+    if (!reaper) {
+        reaper = std::make_unique<reaper_t>();
+        reaper->thread = std::thread([r = reaper.get()]() {
+            std::unique_lock<std::mutex> lock(r->mutex);
+            while (true) {
+                r->cv.wait(lock, [&]() { return r->stop || !r->paths.empty(); });
+                if (r->paths.empty()) {
+                    return; // stop, and all files are removed
+                }
+                const std::string path = std::move(r->paths.front());
+                r->paths.pop_front();
+                lock.unlock();
+                std::error_code ec;
+                fs::remove(path, ec);
+                lock.lock();
+            }
+        });
+    }
+    {
+        std::lock_guard<std::mutex> lock(reaper->mutex);
+        reaper->paths.push_back(filepath);
+    }
+    reaper->cv.notify_one();
+}
+
+void server_trie_kv::remove_later(const std::string & filepath) {
+    std::error_code ec;
+    if (!fs::exists(filepath, ec)) {
+        return;
+    }
+    const std::string trash = filepath + "." + std::to_string(++n_trash) + ".del";
+    fs::remove(trash, ec);
+    fs::rename(filepath, trash, ec);
+    if (ec) {
+        fs::remove(filepath, ec);
+        return;
+    }
+    reap(trash);
+}
+
+std::string server_trie_kv::hold_replaced(const std::string & filepath) {
+    std::error_code ec;
+    if (!fs::exists(filepath, ec)) {
+        return "";
+    }
+    const std::string trash = filepath + "." + std::to_string(++n_trash) + ".del";
+    fs::remove(trash, ec);
+    fs::create_hard_link(filepath, trash, ec);
+    return ec ? "" : trash;
 }
 
 bool server_trie_kv::write_points_footer(const std::string & filepath, const std::vector<int32_t> & points) {
@@ -811,7 +886,7 @@ std::vector<std::string> server_trie_kv::enforce_quota(
             break;
         }
         if (!dry_run) {
-            fs::remove(folder + o.name, ec);
+            remove_later(folder + o.name);
         }
         total = (total > o.size) ? (total - o.size) : 0;
         dropped.push_back(o.name);
@@ -856,7 +931,7 @@ std::vector<std::string> server_trie_kv::enforce_quota(
         }
         const uint64_t sz = files.at(name).size;
         if (!dry_run) {
-            fs::remove(folder + name, ec);
+            remove_later(folder + name);
             used.erase(name);
             files.erase(name);
         }
@@ -1044,8 +1119,7 @@ server_trie_kv_plan server_trie_kv::plan(
         h_chosen.owner.clear();
         h_chosen.dirty = false;
         if (best_file != old_unkept) {
-            std::error_code ec;
-            fs::remove(folder + old_unkept, ec);
+            remove_later(folder + old_unkept);
             files.erase(old_unkept);
         }
     }
