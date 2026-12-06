@@ -445,6 +445,8 @@ struct server_slot {
     std::vector<server_trie_kv_node_cut> trie_saved_cuts;
     double                               trie_restore_ms   = 0.0;
     double                               trie_evict_ms     = 0.0;
+    // start of the last user message of the last prompt, -1 if not known - kept across tasks
+    int32_t                              trie_user_pos     = -1;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -2898,10 +2900,39 @@ private:
         }
     }
 
+    using slot_ckpt_list = std::vector<std::shared_ptr<const common_prompt_checkpoint>>;
+
+    // the checkpoints a restored conversation can resume from: the deepest one, and the one at the last user message
+    // a slot keeps one checkpoint per request, saving all of them makes a leaf file 2x to 3x larger
+    slot_ckpt_list leaf_checkpoints(const server_slot & slot) const {
+        std::shared_ptr<const common_prompt_checkpoint> deepest;
+        std::shared_ptr<const common_prompt_checkpoint> user;
+        const int64_t n_tokens = (int64_t) slot.prompt.tokens.size();
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            if (ckpt->n_tokens <= 0 || ckpt->n_tokens > n_tokens) {
+                continue;
+            }
+            if (!deepest || ckpt->n_tokens >= deepest->n_tokens) {
+                deepest = ckpt;
+            }
+            if (ckpt->n_tokens <= slot.trie_user_pos && (!user || ckpt->n_tokens >= user->n_tokens)) {
+                user = ckpt;
+            }
+        }
+        slot_ckpt_list res;
+        if (user && user != deepest) {
+            res.push_back(user);
+        }
+        if (deepest) {
+            res.push_back(deepest);
+        }
+        return res;
+    }
+
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, const slot_ckpt_list & checkpoints, size_t & n_written) const {
         n_written = 0;
-        if (slot.prompt.checkpoints.empty()) {
+        if (checkpoints.empty()) {
             return true;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
@@ -2911,11 +2942,11 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        const uint32_t count   = (uint32_t) checkpoints.size();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
+        for (const auto & ckpt : checkpoints) {
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -3075,7 +3106,8 @@ private:
         return n_read;
     }
 
-    bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, size_t & n_bytes_out, double & ms_out) const {
+    // is_leaf: the file holds one conversation, save only the checkpoints it can resume from
+    bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, bool is_leaf, size_t & n_bytes_out, double & ms_out) const {
         n_bytes_out = 0;
         ms_out      = 0.0;
         if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
@@ -3099,8 +3131,11 @@ private:
             std::filesystem::remove(tmp_path, ec);
             return false;
         }
+        const slot_ckpt_list checkpoints = is_leaf
+            ? leaf_checkpoints(slot)
+            : slot_ckpt_list(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end());
         size_t nwrite_ckpt = 0;
-        if (!save_slot_checkpoints(tmp_path, slot, nwrite_ckpt)) {
+        if (!save_slot_checkpoints(tmp_path, slot, checkpoints, nwrite_ckpt)) {
             std::error_code ec;
             std::filesystem::remove(tmp_path, ec);
             return false;
@@ -3113,8 +3148,8 @@ private:
         }
 
         std::vector<int32_t> pts;
-        pts.reserve(slot.prompt.checkpoints.size() + 1);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
+        pts.reserve(checkpoints.size() + 1);
+        for (const auto & ckpt : checkpoints) {
             if (ckpt->n_tokens > 0 && ckpt->n_tokens <= (int64_t) slot.prompt.tokens.size()) {
                 pts.push_back((int32_t) ckpt->n_tokens);
             }
@@ -3165,6 +3200,8 @@ private:
         }
         const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
         const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+        // the next prompt may come without message spans, then the shallowest checkpoint of the file stays
+        slot.trie_user_pos = slot.prompt.checkpoints.empty() ? -1 : (int32_t) slot.prompt.checkpoints.front()->n_tokens;
         n_bytes_out = nread + nread_ckpt + nread_dft;
         ms_out      = (ggml_time_us() - t_start) / 1000.0;
         return true;
@@ -3184,7 +3221,7 @@ private:
                 }
                 size_t nb = 0;
                 double save_ms = 0.0;
-                if (save_slot_file_internal(slot, trie_kv->filepath_of(cut.filename), nb, save_ms)) {
+                if (save_slot_file_internal(slot, trie_kv->filepath_of(cut.filename), false, nb, save_ms)) {
                     trie_kv->on_node_saved(cut, save_ms);
                     slot.trie_saved_cuts.push_back(cut);
                 } else {
@@ -3333,7 +3370,7 @@ private:
                     if (use_trie && tplan.applied) {
                         if (!tplan.evict_save_file.empty()) {
                             size_t nb = 0;
-                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(tplan.evict_save_file), nb, trie_evict_ms)) {
+                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(tplan.evict_save_file), true, nb, trie_evict_ms)) {
                                 trie_kv->on_evict_saved(slot->id, tplan.evict_save_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
                             } else {
                                 SLT_WRN(*slot, "trie-kv: failed to save %s before eviction\n", tplan.evict_save_file.c_str());
@@ -3362,7 +3399,7 @@ private:
                         const std::string ev_file = trie_kv->pending_evict_file(slot->id);
                         if (!ev_file.empty()) {
                             size_t nb = 0;
-                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(ev_file), nb, trie_evict_ms)) {
+                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(ev_file), true, nb, trie_evict_ms)) {
                                 trie_kv->on_evict_saved(slot->id, ev_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
                             }
                         }
@@ -3570,7 +3607,8 @@ private:
                     }
 
                     size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+                    const slot_ckpt_list checkpoints(slot->prompt.checkpoints.begin(), slot->prompt.checkpoints.end());
+                    if (!save_slot_checkpoints(filepath, *slot, checkpoints, nwrite_ckpt)) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
                     }
@@ -4643,6 +4681,14 @@ private:
 
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
+
+                        {
+                            // a prompt without message spans keeps the position while it is still part of the prompt
+                            const int32_t pos = slot.task->params.message_spans.last_user_message_pos();
+                            if (pos >= 0 || n_past < slot.trie_user_pos) {
+                                slot.trie_user_pos = pos;
+                            }
+                        }
 
                         metrics.add_prompt_cached(n_past);
 
