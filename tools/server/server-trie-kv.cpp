@@ -297,17 +297,6 @@ void server_trie_kv::remove_later(const std::string & filepath) {
     reap(trash);
 }
 
-std::string server_trie_kv::hold_replaced(const std::string & filepath) {
-    std::error_code ec;
-    if (!fs::exists(filepath, ec)) {
-        return "";
-    }
-    const std::string trash = filepath + "." + std::to_string(++n_trash) + ".del";
-    fs::remove(trash, ec);
-    fs::create_hard_link(filepath, trash, ec);
-    return ec ? "" : trash;
-}
-
 bool server_trie_kv::write_points_footer(const std::string & filepath, const std::vector<int32_t> & points) {
     std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
     if (!ofs) {

@@ -3431,13 +3431,13 @@ private:
         pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
         server_trie_kv::write_points_footer(tmp_path, pts);
 
-        // the rename frees the file that it replaces, and that takes time: a thread does it
-        const std::string replaced = trie_kv ? trie_kv->hold_replaced(filepath) : "";
+        // a rename that replaces a file makes ext4 allocate and flush the new file at once (auto_da_alloc), about 0.3 ms for each MiB
+        // move the old file away first, a thread removes it
+        if (trie_kv) {
+            trie_kv->remove_later(filepath);
+        }
         std::error_code ec;
         std::filesystem::rename(tmp_path, filepath, ec);
-        if (!replaced.empty()) {
-            trie_kv->reap(replaced);
-        }
         if (ec) {
             std::filesystem::remove(tmp_path, ec);
             return false;

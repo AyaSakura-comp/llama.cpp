@@ -186,16 +186,9 @@ public:
     // Return the number of tokens of a file of the index (or 0)
     int32_t n_tokens_of(const std::string & filename) const;
 
-    // Remove a file of the cache folder without a wait: to remove a large file takes 0.3 ms for each MiB
+    // Remove a file of the cache folder without a wait: to remove a large file takes time
     // the file gets a name that the index does not see, then a thread removes it
     void remove_later(const std::string & filepath);
-
-    // For a rename that replaces filepath: give the file a second name, so that the rename does not have to free it
-    // returns the second name (or ""), pass it to reap() after the rename
-    std::string hold_replaced(const std::string & filepath);
-
-    // Remove a file on the reaper thread
-    void reap(const std::string & filepath);
 
     // Enforce disk quota (evicting LRU leaves before active nodes; never evicts `keep_set`)
     std::vector<std::string> enforce_quota(const std::unordered_set<std::string> & keep_set, bool dry_run = false);
@@ -269,6 +262,7 @@ private:
     std::unique_ptr<reaper_t> reaper;
     uint64_t                  n_trash = 0;
 
+    void reap(const std::string & filepath);
     void touch(const std::string & name);
     void load_state();
     void save_state() const;
