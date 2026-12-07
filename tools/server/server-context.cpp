@@ -27,15 +27,20 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <limits>
+#include <mutex>
 #include <random>
 #include <utility>
 #include <fstream>
+#include <system_error>
+
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1127,6 +1132,7 @@ public:
     }
 
     ~server_context_impl() {
+        saver_stop();
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1204,6 +1210,12 @@ private:
     mutable bool idle_save_stopped = false;
     // time of the parts of the last slot file save: llama state, checkpoints, draft state, footer and rename
     mutable double save_part_ms[4] = { 0.0, 0.0, 0.0, 0.0 };
+    // a slot that another conversation takes is copied to host memory and a thread writes its file - env: LLAMA_SERVER_SAVE_THREAD
+    bool   save_thread         = true;
+    // the most slot data that waits for the thread, a save with more data writes the file itself - env: LLAMA_SERVER_SAVE_THREAD_MIB
+    size_t save_thread_n_max   = 4096ull * 1024 * 1024;
+    // for tests: the thread waits this time before it writes a file - env: LLAMA_SERVER_SAVE_THREAD_DELAY_MS
+    int32_t save_thread_delay_ms = 0;
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -1257,6 +1269,7 @@ private:
             }
             SRV_INF("%s", "server is entering sleeping state\n");
             save_trie_leaves();
+            save_jobs_finish();
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1726,6 +1739,19 @@ private:
             if (env_idle_save) {
                 idle_save_ms = atoi(env_idle_save);
             }
+
+            const char * env_save_thread     = getenv("LLAMA_SERVER_SAVE_THREAD");
+            const char * env_save_thread_mib = getenv("LLAMA_SERVER_SAVE_THREAD_MIB");
+            if (env_save_thread) {
+                save_thread = atoi(env_save_thread) != 0;
+            }
+            if (env_save_thread_mib) {
+                save_thread_n_max = (size_t) std::max(0, atoi(env_save_thread_mib)) * 1024 * 1024;
+            }
+            const char * env_save_thread_delay = getenv("LLAMA_SERVER_SAVE_THREAD_DELAY_MS");
+            if (env_save_thread_delay) {
+                save_thread_delay_ms = std::max(0, atoi(env_save_thread_delay));
+            }
         }
 
         {
@@ -2147,6 +2173,11 @@ private:
     // a request that comes during the save stops it
     void idle_work() {
         if (!trie_kv || idle_save_ms < 0 || sleeping || ctx_tgt == nullptr) {
+            return;
+        }
+        save_jobs_poll();
+        // one file at a time: the thread writes the file of a slot that a conversation took
+        if (saver_is_busy()) {
             return;
         }
         if (ggml_time_ms() < t_idle_save_next || queue_tasks.queue_tasks_deferred_size() > 0) {
@@ -3095,6 +3126,76 @@ private:
         return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
     }
 
+    // data of a slot file that goes to host memory
+    struct file_part {
+        void * dst;
+        size_t pos;
+        size_t size;
+    };
+
+    // as ckpt_read_buf(), but the data stays in the file: read_file_parts() reads it
+    // offset: the position in the file where n_read is 0
+    template <typename Buf>
+    static bool ckpt_read_buf_later(std::ifstream & ifs, Buf & buf, size_t offset, size_t n_avail, size_t & n_read, std::vector<file_part> & parts) {
+        uint64_t n = 0;
+        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+            return false;
+        }
+        buf.resize(n);
+        if (n == 0) {
+            return true;
+        }
+        parts.push_back({buf.data(), offset + n_read, (size_t) n});
+        n_read += n;
+        return (bool) ifs.seekg((std::streamoff) n, std::ios::cur);
+    }
+
+    // read parts of a file into host memory, on several threads
+    // the kernel gives new memory one page at a time, that takes as long as the copy: the threads share the two
+    static bool read_file_parts(const std::string & filepath, const std::vector<file_part> & parts) {
+        // LLAMA_STATE_THREADS: also the number of threads that read tensor data in llama_state_seq_load_file()
+        static const int n_threads = []() {
+            const char * env = getenv("LLAMA_STATE_THREADS");
+            return env ? std::max(1, atoi(env)) : 8;
+        }();
+
+        // pieces of a limited size, each thread takes the next one
+        const size_t n_piece_max = 4 * 1024 * 1024;
+        std::vector<file_part> pieces;
+        for (const auto & part : parts) {
+            for (size_t n_done = 0; n_done < part.size; n_done += n_piece_max) {
+                pieces.push_back({(char *) part.dst + n_done, part.pos + n_done, std::min(n_piece_max, part.size - n_done)});
+            }
+        }
+
+        std::atomic<size_t> i_next{0};
+        std::atomic<bool> failed{false};
+        auto work = [&]() {
+            std::ifstream ifs(filepath, std::ios::binary);
+            for (size_t i = i_next.fetch_add(1); i < pieces.size() && !failed.load(); i = i_next.fetch_add(1)) {
+                if (!ifs || !ifs.seekg((std::streamoff) pieces[i].pos) || !ifs.read((char *) pieces[i].dst, pieces[i].size)) {
+                    failed.store(true);
+                }
+            }
+        };
+
+        std::vector<std::thread> workers;
+        const size_t n_workers = std::min((size_t) n_threads, pieces.size());
+        for (size_t i = 1; i < n_workers; i++) {
+            try {
+                workers.emplace_back(work);
+            } catch (const std::system_error &) {
+                // no more threads: the threads that started do the work
+                break;
+            }
+        }
+        work();
+        for (auto & worker : workers) {
+            worker.join();
+        }
+        return !failed.load();
+    }
+
     static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
         // in small pieces, as llama_file::write_raw(): a large write makes the page cache ask for 2 MiB blocks of memory
         const size_t n_piece_max = 32 * 1024;
@@ -3161,18 +3262,25 @@ private:
         return res;
     }
 
-    // returns false if the appendix could not be written completely
+    // result of the write of a part of a slot file
+    enum slot_write_res {
+        SLOT_WRITE_OK,
+        SLOT_WRITE_NO_FILE,  // the file did not open
+        SLOT_WRITE_STOPPED,  // is_stopped() returned true
+        SLOT_WRITE_FAILED,   // the part is incomplete
+    };
+
+    // append the checkpoints to a slot file
     // is_stopped: asked before each checkpoint, the appendix is incomplete when it returns true
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, const slot_ckpt_list & checkpoints, size_t & n_written,
-                               const std::function<bool()> & is_stopped = nullptr) const {
+    static slot_write_res write_slot_checkpoints(const std::string & filepath, const slot_ckpt_list & checkpoints, size_t & n_written,
+                                                 const std::function<bool()> & is_stopped) {
         n_written = 0;
         if (checkpoints.empty()) {
-            return true;
+            return SLOT_WRITE_OK;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
-            return false;
+            return SLOT_WRITE_NO_FILE;
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
@@ -3188,17 +3296,26 @@ private:
             if (!ckpt_write_buf_stop(ofs, cur.data_tgt,  n_written, is_stopped) ||
                 !ckpt_write_buf_stop(ofs, cur.data_dft,  n_written, is_stopped) ||
                 !ckpt_write_buf_stop(ofs, cur.data_spec, n_written, is_stopped)) {
-                return false;
+                return SLOT_WRITE_STOPPED;
             }
         }
         ofs.flush();
-        if (!ofs) {
+        return ofs ? SLOT_WRITE_OK : SLOT_WRITE_FAILED;
+    }
+
+    // returns false if the appendix could not be written completely
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, const slot_ckpt_list & checkpoints, size_t & n_written,
+                               const std::function<bool()> & is_stopped = nullptr) const {
+        const slot_write_res res = write_slot_checkpoints(filepath, checkpoints, n_written, is_stopped);
+        if (res == SLOT_WRITE_NO_FILE) {
+            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+        } else if (res == SLOT_WRITE_FAILED) {
             SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
-            return false;
+        } else if (res == SLOT_WRITE_OK && !checkpoints.empty()) {
+            SLT_INF(slot, "appended %zu context checkpoint(s) (%.3f MiB) to '%s'\n",
+                    checkpoints.size(), (float) n_written / 1024 / 1024, filepath.c_str());
         }
-        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
-                count, (float) n_written / 1024 / 1024, filepath.c_str());
-        return true;
+        return res == SLOT_WRITE_OK;
     }
 
     // returns the number of bytes consumed, 0 if there is no usable appendix
@@ -3222,16 +3339,19 @@ private:
             return 0;
         }
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
+        // where the data of each checkpoint is in the file: first read the sizes, then all the data at the same time
+        std::list<std::vector<file_part>> ckpt_parts;
         for (uint32_t i = 0; i < count; ++i) {
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
             auto & cur = *ckpt;
+            std::vector<file_part> cur_parts;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
                 !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+                !ckpt_read_buf_later(ifs, cur.data_tgt,  offset, n_avail, n_read, cur_parts) ||
+                !ckpt_read_buf_later(ifs, cur.data_dft,  offset, n_avail, n_read, cur_parts) ||
+                !ckpt_read_buf_later(ifs, cur.data_spec, offset, n_avail, n_read, cur_parts)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
@@ -3241,8 +3361,20 @@ private:
                 return 0;
             }
             checkpoints.push_back(std::move(ckpt));
+            ckpt_parts.push_back(std::move(cur_parts));
             if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
                 checkpoints.pop_front();
+                ckpt_parts.pop_front();
+            }
+        }
+        {
+            std::vector<file_part> parts;
+            for (const auto & cur_parts : ckpt_parts) {
+                parts.insert(parts.end(), cur_parts.begin(), cur_parts.end());
+            }
+            if (!read_file_parts(filepath, parts)) {
+                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
             }
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
@@ -3266,27 +3398,21 @@ private:
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
-    // returns false if the draft state could not be written completely
+    // append the draft state to a slot file
     // is_stopped: asked before the write, the file has no draft state when it returns true
-    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written, const std::function<bool()> & is_stopped = nullptr) const {
+    template <typename Buf>
+    static slot_write_res write_slot_draft(const std::string & filepath, const Buf & data_dft, const std::vector<uint8_t> & data_spec, size_t & n_written,
+                                           const std::function<bool()> & is_stopped) {
         n_written = 0;
-        std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
-        if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        }
-        common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
-            return true;
+            return SLOT_WRITE_OK;
         }
         if (is_stopped && is_stopped()) {
-            return false;
+            return SLOT_WRITE_STOPPED;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
-            SLT_WRN(slot, "failed to append the draft state to '%s'\n", filepath.c_str());
-            return false;
+            return SLOT_WRITE_NO_FILE;
         }
         const uint32_t magic   = SLOT_DRAFT_MAGIC;
         const uint32_t version = SLOT_DRAFT_VERSION;
@@ -3294,15 +3420,37 @@ private:
         ckpt_write(ofs, &version, sizeof(version), n_written);
         if (!ckpt_write_buf_stop(ofs, data_dft,  n_written, is_stopped) ||
             !ckpt_write_buf_stop(ofs, data_spec, n_written, is_stopped)) {
-            return false;
+            return SLOT_WRITE_STOPPED;
         }
         ofs.flush();
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
-            return false;
+        return ofs ? SLOT_WRITE_OK : SLOT_WRITE_FAILED;
+    }
+
+    // the state of the draft context and the speculative state of a slot
+    void get_slot_draft(const server_slot & slot, common_state_data & data_dft, std::vector<uint8_t> & data_spec) const {
+        data_dft.clear();
+        data_spec.clear();
+        if (ctx_dft != nullptr) {
+            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
-        SLT_INF(slot, "appended the draft state (%.3f MiB) to '%s'\n", (float) n_written / 1024 / 1024, filepath.c_str());
-        return true;
+        common_speculative_get_state(spec.get(), slot.id, data_spec);
+    }
+
+    // returns false if the draft state could not be written completely
+    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written, const std::function<bool()> & is_stopped = nullptr) const {
+        common_state_data    data_dft;
+        std::vector<uint8_t> data_spec;
+        get_slot_draft(slot, data_dft, data_spec);
+        const slot_write_res res = write_slot_draft(filepath, data_dft, data_spec, n_written, is_stopped);
+        if (res == SLOT_WRITE_NO_FILE) {
+            SLT_WRN(slot, "failed to append the draft state to '%s'\n", filepath.c_str());
+        } else if (res == SLOT_WRITE_FAILED) {
+            SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
+        } else if (res == SLOT_WRITE_OK && n_written > 0) {
+            SLT_INF(slot, "appended the draft state (%.3f MiB) to '%s'\n", (float) n_written / 1024 / 1024, filepath.c_str());
+        }
+        return res == SLOT_WRITE_OK;
     }
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
@@ -3323,17 +3471,24 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_DRAFT_MAGIC) {
             return 0;
         }
-        std::vector<uint8_t> data_dft;
+        // the state of the draft context stays in the file: llama_state_seq_set_data_file() reads it straight into the context
+        uint64_t n_dft = 0;
         std::vector<uint8_t> data_spec;
         if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
+            !ckpt_read(ifs, &n_dft, sizeof(n_dft), n_read) || n_dft > n_avail - n_read) {
+            SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
+            return 0;
+        }
+        const size_t pos_dft = offset + n_read;
+        n_read += n_dft;
+        if (!ifs.seekg((std::streamoff) n_dft, std::ios::cur) ||
             !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
-        if (!data_dft.empty()) {
+        if (n_dft > 0) {
             if (ctx_dft == nullptr ||
-                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
+                llama_state_seq_set_data_file(ctx_dft, filepath.c_str(), pos_dft, n_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_dft) {
                 if (ctx_dft != nullptr) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }
@@ -3348,6 +3503,21 @@ private:
         return n_read;
     }
 
+    // the numbers of tokens at which a conversation can go on from a slot file
+    static std::vector<int32_t> slot_file_points(const server_slot & slot, const slot_ckpt_list & checkpoints) {
+        std::vector<int32_t> pts;
+        pts.reserve(checkpoints.size() + 1);
+        for (const auto & ckpt : checkpoints) {
+            if (ckpt->n_tokens > 0 && ckpt->n_tokens <= (int64_t) slot.prompt.tokens.size()) {
+                pts.push_back((int32_t) ckpt->n_tokens);
+            }
+        }
+        pts.push_back((int32_t) slot.prompt.tokens.size());
+        std::sort(pts.begin(), pts.end());
+        pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+        return pts;
+    }
+
     // is_leaf: the file holds one conversation, save only the checkpoints it can resume from
     // can_abort: stop when a request waits
     bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, bool is_leaf, size_t & n_bytes_out, double & ms_out, bool can_abort = false) const {
@@ -3356,6 +3526,9 @@ private:
         if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
             return false;
         }
+        // the thread can have an older state of the same conversation to write to this file
+        saver_wait(&filepath);
+
         const int64_t t_start = ggml_time_us();
         std::vector<char> packed;
         try {
@@ -3425,16 +3598,7 @@ private:
             return false;
         }
 
-        std::vector<int32_t> pts;
-        pts.reserve(checkpoints.size() + 1);
-        for (const auto & ckpt : checkpoints) {
-            if (ckpt->n_tokens > 0 && ckpt->n_tokens <= (int64_t) slot.prompt.tokens.size()) {
-                pts.push_back((int32_t) ckpt->n_tokens);
-            }
-        }
-        pts.push_back((int32_t) slot.prompt.tokens.size());
-        std::sort(pts.begin(), pts.end());
-        pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+        const std::vector<int32_t> pts = slot_file_points(slot, checkpoints);
         server_trie_kv::write_points_footer(tmp_path, pts);
 
         // a rename that replaces a file makes ext4 allocate and flush the new file at once (auto_da_alloc), about 0.3 ms for each MiB
@@ -3460,9 +3624,291 @@ private:
         return true;
     }
 
+    // A slot file that a thread writes. The data of the slot is in host memory, so the slot is free for another conversation at once:
+    // the copy takes much less time than the write of the file.
+    struct slot_save_job {
+        int32_t              id_slot = -1;
+        std::string          filename;     // the name of the file in the trie
+        std::string          filepath;
+        server_tokens        tokens;
+        std::vector<char>    packed;       // the tokens, as the file holds them
+        common_state_data    data_tgt;     // llama_state_seq_get_data() of the target context
+        slot_ckpt_list       checkpoints;
+        common_state_data    data_dft;     // the same for the draft context
+        std::vector<uint8_t> data_spec;
+        std::vector<int32_t> pts;
+        size_t               n_data   = 0; // size of the slot data in host memory
+        double               ms_copy  = 0.0;
+        // the result
+        bool                 ok       = false;
+        size_t               n_bytes  = 0;
+        double               ms_write = 0.0;
+    };
+
+    struct slot_saver {
+        std::thread             thread;
+        std::mutex              mutex;
+        std::condition_variable cv;       // the thread waits for a job
+        std::condition_variable cv_done;  // the server waits for the end of a job
+        // the thread works on the first job, and moves it to the done jobs after that
+        std::deque<std::unique_ptr<slot_save_job>> jobs;
+        std::deque<std::unique_ptr<slot_save_job>> done;
+        size_t n_data = 0;  // slot data of the jobs that are not done
+        bool   stop   = false;
+    };
+    mutable slot_saver saver;
+
+    // runs on the thread: no use of the contexts or of the slots
+    static void write_save_job(slot_save_job & job) {
+        const int64_t t_start = ggml_time_us();
+        const std::string tmp_path = job.filepath + ".tmp";
+        std::error_code ec;
+
+        size_t n_ckpt = 0;
+        size_t n_dft  = 0;
+        const size_t n_state = llama_state_seq_save_file_data(
+            tmp_path.c_str(), job.data_tgt.data(), job.data_tgt.size(),
+            reinterpret_cast<const llama_token *>(job.packed.data()), job.packed.size() / sizeof(llama_token));
+        bool ok = n_state > 0 &&
+            write_slot_checkpoints(tmp_path, job.checkpoints, n_ckpt, nullptr) == SLOT_WRITE_OK &&
+            write_slot_draft(tmp_path, job.data_dft, job.data_spec, n_dft, nullptr) == SLOT_WRITE_OK;
+        if (ok) {
+            server_trie_kv::write_points_footer(tmp_path, job.pts);
+
+            // a rename that replaces a file makes ext4 allocate and flush the new file at once: move the old file away first
+            const std::string old_path = job.filepath + ".old.del";
+            const bool has_old = std::filesystem::exists(job.filepath, ec);
+            if (has_old) {
+                std::filesystem::rename(job.filepath, old_path, ec);
+            }
+            std::filesystem::rename(tmp_path, job.filepath, ec);
+            ok = !ec;
+            if (has_old) {
+                std::filesystem::remove(old_path, ec);
+            }
+        }
+        if (!ok) {
+            std::filesystem::remove(tmp_path, ec);
+        }
+
+        // the memory goes back for the next save
+        job.data_tgt = common_state_data();
+        job.data_dft = common_state_data();
+        job.checkpoints.clear();
+
+        job.ok       = ok;
+        job.n_bytes  = n_state + n_ckpt + n_dft + sizeof(uint32_t) * (2 + job.pts.size());
+        job.ms_write = (ggml_time_us() - t_start) / 1000.0;
+    }
+
+    void saver_run() const {
+        std::unique_lock<std::mutex> lock(saver.mutex);
+        while (true) {
+            saver.cv.wait(lock, [&]() { return saver.stop || !saver.jobs.empty(); });
+            if (saver.jobs.empty()) {
+                return; // stop, and all the files are written
+            }
+            slot_save_job * job = saver.jobs.front().get();
+            lock.unlock();
+            if (save_thread_delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(save_thread_delay_ms));
+            }
+            write_save_job(*job);
+            lock.lock();
+            saver.n_data -= job->n_data;
+            saver.done.push_back(std::move(saver.jobs.front()));
+            saver.jobs.pop_front();
+            saver.cv_done.notify_all();
+        }
+    }
+
+    // wait until the thread has written all the files for which is_wanted() returns true
+    // returns the time of the wait in ms
+    template <typename F>
+    double saver_wait_for(F && is_wanted) const {
+        std::unique_lock<std::mutex> lock(saver.mutex);
+        auto is_done = [&]() {
+            for (const auto & job : saver.jobs) {
+                if (is_wanted(*job)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (is_done()) {
+            return 0.0;
+        }
+        const int64_t t_start = ggml_time_us();
+        saver.cv_done.wait(lock, is_done);
+        return (ggml_time_us() - t_start) / 1000.0;
+    }
+
+    // wait until the thread has written this file (all its files when filepath is null)
+    void saver_wait(const std::string * filepath) const {
+        saver_wait_for([&](const slot_save_job & job) {
+            return filepath == nullptr || job.filepath == *filepath;
+        });
+    }
+
+    bool saver_is_busy() const {
+        std::lock_guard<std::mutex> lock(saver.mutex);
+        return !saver.jobs.empty();
+    }
+
+    void saver_stop() {
+        if (!saver.thread.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(saver.mutex);
+            saver.stop = true;
+        }
+        saver.cv.notify_all();
+        saver.thread.join();
+    }
+
+    // tell the trie about the files that the thread wrote
+    void save_jobs_poll() {
+        std::deque<std::unique_ptr<slot_save_job>> done;
+        {
+            std::lock_guard<std::mutex> lock(saver.mutex);
+            done.swap(saver.done);
+        }
+        for (const auto & job : done) {
+            if (!job->ok) {
+                SRV_WRN("trie-kv: failed to write %s, the cache does not have the conversation that slot %d had\n", job->filename.c_str(), job->id_slot);
+            } else if (trie_kv) {
+                trie_kv->on_evict_written(job->id_slot, job->filename, (int32_t) job->tokens.size(), job->ms_copy, job->ms_write);
+            }
+        }
+    }
+
+    // the slots or the server go away: all the files must be there
+    void save_jobs_finish() {
+        saver_wait(nullptr);
+        save_jobs_poll();
+    }
+
+    // Tell the trie about the files that the thread wrote, before the trie makes the plan for a prompt.
+    // When the thread did not write yet a file from which this prompt can go on, wait for that file.
+    // Returns the time of the wait in ms.
+    double save_jobs_sync(const server_tokens & tokens) {
+        const double ms = saver_wait_for([&](const slot_save_job & job) {
+            return !job.pts.empty() && (int32_t) job.tokens.get_common_prefix(tokens) >= job.pts.front();
+        });
+        save_jobs_poll();
+        return ms;
+    }
+
+    // the memory that the system can give without swap, in bytes (SIZE_MAX when not known)
+    static size_t system_memory_available() {
+        std::ifstream ifs("/proc/meminfo");
+        std::string key;
+        size_t      n_kib = 0;
+        while (ifs >> key >> n_kib) {
+            if (key == "MemAvailable:") {
+                return n_kib * 1024;
+            }
+            ifs.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        }
+        return SIZE_MAX;
+    }
+
+    // First part of the save of a slot that another conversation takes now: copy the slot data, the thread writes the file.
+    // Returns false when that is not possible, then the caller writes the file itself.
+    bool save_slot_start(const server_slot & slot, const std::string & filename, double & ms_out) {
+        ms_out = 0.0;
+        if (!save_thread || !trie_kv || slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
+            return false;
+        }
+        const int64_t t_start = ggml_time_us();
+
+        auto job = std::make_unique<slot_save_job>();
+        job->id_slot  = slot.id;
+        job->filename = filename;
+        job->filepath = trie_kv->filepath_of(filename);
+        try {
+            job->packed = slot.prompt.tokens.serialize();
+        } catch (...) {
+            return false;
+        }
+        GGML_ASSERT(job->packed.size() % sizeof(llama_token) == 0);
+
+        const size_t n_tgt = llama_state_seq_get_size(ctx_tgt, slot.id);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (n_tgt == 0) {
+            return false;
+        }
+        // the checkpoints stay in memory until the file is written
+        job->checkpoints = leaf_checkpoints(slot);
+        job->n_data      = n_tgt + n_dft;
+        for (const auto & ckpt : job->checkpoints) {
+            job->n_data += ckpt->size();
+        }
+        {
+            std::lock_guard<std::mutex> lock(saver.mutex);
+            if (saver.n_data + job->n_data > save_thread_n_max) {
+                return false;
+            }
+        }
+        // the copy must not use the last memory of the system: the direct save needs no memory
+        const size_t n_margin = 4096ull * 1024 * 1024;
+        const size_t n_avail  = system_memory_available();
+        if (n_avail < n_margin || n_avail - n_margin < n_tgt + n_dft) {
+            return false;
+        }
+        try {
+            job->data_tgt.resize(n_tgt);
+            job->data_dft.resize(n_dft);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        if (llama_state_seq_get_data(ctx_tgt, job->data_tgt.data(), n_tgt, slot.id) != n_tgt) {
+            return false;
+        }
+        if (n_dft > 0 && llama_state_seq_get_data_ext(ctx_dft, job->data_dft.data(), n_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_dft) {
+            return false;
+        }
+        common_speculative_get_state(spec.get(), slot.id, job->data_spec);
+        job->pts     = slot_file_points(slot, job->checkpoints);
+        job->tokens  = slot.prompt.tokens.clone();
+        job->ms_copy = ms_out = (ggml_time_us() - t_start) / 1000.0;
+
+        {
+            std::lock_guard<std::mutex> lock(saver.mutex);
+            if (!saver.thread.joinable()) {
+                try {
+                    saver.thread = std::thread([this]() { saver_run(); });
+                } catch (const std::system_error &) {
+                    return false;
+                }
+            }
+            saver.n_data += job->n_data;
+            saver.jobs.push_back(std::move(job));
+        }
+        saver.cv.notify_one();
+        return true;
+    }
+
+    // save the conversation of a slot that another conversation takes now
+    bool save_slot_evict(server_slot & slot, const std::string & file, double & ms_out) {
+        if (save_slot_start(slot, file, ms_out)) {
+            trie_kv->on_evict_started(slot.id, file);
+            return true;
+        }
+        size_t nb = 0;
+        if (save_slot_file_internal(slot, trie_kv->filepath_of(file), true, nb, ms_out)) {
+            trie_kv->on_evict_saved(slot.id, file, (int32_t) slot.prompt.n_tokens(), ms_out);
+            return true;
+        }
+        return false;
+    }
+
     bool restore_slot_file_internal(server_slot & slot, const std::string & filepath, size_t & n_bytes_out, double & ms_out) {
         n_bytes_out = 0;
         ms_out      = 0.0;
+        // the thread can have a newer state of the conversation to write to this file
+        saver_wait(&filepath);
         const int64_t t_start = ggml_time_us();
         size_t nread = 0;
         try {
@@ -3487,12 +3933,18 @@ private:
             slot.prompt_clear();
             return false;
         }
+        const int64_t t_state = ggml_time_us();
         const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
+        const int64_t t_ckpt = ggml_time_us();
         const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+        const int64_t t_end = ggml_time_us();
         // the next prompt may come without message spans, then the shallowest checkpoint of the file stays
         slot.trie_user_pos = slot.prompt.checkpoints.empty() ? -1 : (int32_t) slot.prompt.checkpoints.front()->n_tokens;
         n_bytes_out = nread + nread_ckpt + nread_dft;
-        ms_out      = (ggml_time_us() - t_start) / 1000.0;
+        ms_out      = (t_end - t_start) / 1000.0;
+        // the request waits for the restore: tell which part took the time
+        SLT_INF(slot, "restored '%s' in %.1f ms: state %.1f ms, checkpoints %.1f ms, draft %.1f ms\n",
+                filepath.c_str(), ms_out, (t_state - t_start) / 1000.0, (t_ckpt - t_state) / 1000.0, (t_end - t_ckpt) / 1000.0);
         return true;
     }
 
@@ -3593,6 +4045,10 @@ private:
 
                     server_trie_kv_plan tplan;
                     server_slot_plan    plan;
+                    double trie_evict_ms = 0.0;
+                    if (trie_kv) {
+                        trie_evict_ms = save_jobs_sync(task.tokens);
+                    }
                     if (use_trie) {
                         std::vector<server_trie_kv_slot_state> sstates;
                         sstates.reserve(slots.size());
@@ -3667,16 +4123,14 @@ private:
                         }
                     }
 
-                    double trie_evict_ms   = 0.0;
                     double trie_restore_ms = 0.0;
                     if (use_trie && tplan.applied) {
                         if (!tplan.evict_save_file.empty()) {
-                            size_t nb = 0;
-                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(tplan.evict_save_file), true, nb, trie_evict_ms)) {
-                                trie_kv->on_evict_saved(slot->id, tplan.evict_save_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
-                            } else {
+                            double ms = 0.0;
+                            if (!save_slot_evict(*slot, tplan.evict_save_file, ms)) {
                                 SLT_WRN(*slot, "trie-kv: failed to save %s before eviction\n", tplan.evict_save_file.c_str());
                             }
+                            trie_evict_ms += ms;
                         }
                         if (!tplan.restore_file.empty()) {
                             size_t nb = 0;
@@ -3714,10 +4168,9 @@ private:
                     } else if (trie_kv) {
                         const std::string ev_file = trie_kv->pending_evict_file(slot->id);
                         if (!ev_file.empty()) {
-                            size_t nb = 0;
-                            if (save_slot_file_internal(*slot, trie_kv->filepath_of(ev_file), true, nb, trie_evict_ms)) {
-                                trie_kv->on_evict_saved(slot->id, ev_file, (int32_t) slot->prompt.n_tokens(), trie_evict_ms);
-                            }
+                            double ms = 0.0;
+                            save_slot_evict(*slot, ev_file, ms);
+                            trie_evict_ms += ms;
                         }
                         if (!task.is_stateless()) {
                             trie_kv->on_slot_reset_external(slot->id);
@@ -6000,6 +6453,7 @@ void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
     impl->save_trie_leaves();
+    impl->save_jobs_finish();
 }
 
 void server_context::terminate() {

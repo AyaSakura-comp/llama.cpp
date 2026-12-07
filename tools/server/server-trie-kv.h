@@ -152,6 +152,12 @@ public:
     // Notify after evict-save completed
     void on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms, bool is_idle = false);
 
+    // The server has a copy of the slot data and writes the file later: the slot needs no more save
+    void on_evict_started(int32_t id_slot, const std::string & filename);
+
+    // The file of on_evict_started() is written
+    void on_evict_written(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms_copy, double ms_write);
+
     // the slot to save while the server is idle: the one that the next new conversation takes, when it holds an unsaved conversation
     // returns -1 when a slot is free to take
     int32_t idle_save_slot(const std::vector<server_trie_kv_slot_state> & slot_states) const;
