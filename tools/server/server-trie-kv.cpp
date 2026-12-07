@@ -881,6 +881,14 @@ std::vector<std::string> server_trie_kv::enforce_quota(
         dropped.push_back(o.name);
     }
 
+    // within the quota no file of this model goes: skip the last-used scan, it compares every node with every file
+    if (total <= max_bytes) {
+        if (!dropped.empty() && !dry_run) {
+            save_state();
+        }
+        return dropped;
+    }
+
     const auto last = compute_last_used();
     std::vector<std::string> order;
     order.reserve(files.size());
