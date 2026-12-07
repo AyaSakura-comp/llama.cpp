@@ -392,6 +392,19 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_hybrid {
+    bool    enabled        = false; // combine neural draft with prompt-lookup suffix copies
+    int32_t max_copy       = 31;    // max draft tokens in a verified hybrid verify window (31 -> 32 rows)
+    int32_t enter_match    = 10;    // min context suffix match length to start a copy
+    int32_t copy_agree     = 1;     // leading tokens that must agree with neural draft (0 = always)
+    bool    copy_tail      = true;  // append context continuation past neural draft chain
+    int32_t resume_match   = 3;     // min match length near a broken copy cursor to resume
+    int32_t resume_reach   = 48;    // max tokens past a break to search for resume
+    bool    copy_hold      = true;  // stop autoregressive drafter (MTP) early when prefix copy agrees
+    bool    adaptive_depth = false; // dynamically shrink neural draft depth on low-acceptance regimes
+    int32_t adaptive_min   = 1;     // floor for adaptive neural draft depth
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -400,6 +413,8 @@ struct common_params_speculative {
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
+
+    common_params_speculative_hybrid hybrid;
 
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
@@ -426,7 +441,14 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+        int32_t n = draft.n_max;
+        if (hybrid.enabled) {
+            n = std::max(n, hybrid.max_copy);
+        }
+        return static_cast<uint32_t>(std::max<int32_t>(0, n));
     }
 };
 

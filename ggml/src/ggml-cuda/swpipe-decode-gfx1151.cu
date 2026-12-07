@@ -1196,68 +1196,152 @@ static __global__ void moe_gate_up_swiglu_4w_swpipe_k(
         }
     };
 
+    auto load_y_one = [&](int kp, int t) __attribute__((always_inline)) {
+        const int kbx = 2 * kp + half_id;
+        if constexpr (type_gu == GGML_TYPE_IQ4_XS) {
+            return load_y_iq4xs_lane(y_q8_1 + t * nblocks_y + kbx * 8, sub);
+        } else {
+            return load_y_kquant_lane(y_q8_1 + t * nblocks_y + kbx * 8, sub);
+        }
+    };
+
+    auto accum_w_stream = [&](const RawWT & rw, int kp, float (&acc)[MAX_T]) __attribute__((always_inline)) {
+        if constexpr (type_gu == GGML_TYPE_Q4_K) {
+            const UnpackedQ4K uw = unpack_q4k_lane(rw, sub);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if ((EXACT_T || t < T) && (tok_mask & (1u << t))) {
+                    acc[t] += dot_q4k_reg(uw, load_y_one(kp, t));
+                }
+            }
+        } else if constexpr (type_gu == GGML_TYPE_Q5_K) {
+            const UnpackedQ5K uw = unpack_q5k_lane(rw, sub);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if ((EXACT_T || t < T) && (tok_mask & (1u << t))) {
+                    acc[t] += dot_q5k_reg(uw, load_y_one(kp, t));
+                }
+            }
+        } else {
+            const UnpackedIQ4XS uw = unpack_iq4xs_lane(rw, sub);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if ((EXACT_T || t < T) && (tok_mask & (1u << t))) {
+                    acc[t] += dot_iq4xs_reg(uw, load_y_one(kp, t));
+                }
+            }
+        }
+    };
+
     float acc_g[MAX_T] = {0.0f};
     float acc_u[MAX_T] = {0.0f};
 
     // 8-Stage Gate <-> Up Ping-Pong Software Pipeline (low VGPRs -> 64 waves/WGP!)
     // Kept single-path TEMPORAL: preserves HotExpertArena AND dynamic token-to-token
     // active-expert locality in 32 MiB MALL (zero spills across MAX_T=1..8).
+    // For MAX_T > 4, stream y_q8_1 lazily only for active tok_mask bits to avoid
+    // 80-VGPR y_cur[8]+y_nxt[8] register bloat (254 -> ~115 VGPRs, 5w -> 13w/SIMD)
+    // and skip ~85% unused token activation loads.
     RawWT rg_cur = load_w(gp, 0);
-    RawYT y_cur[MAX_T];
-    load_y_all(0, y_cur);
-
-    if (k_pairs == 4) {
+    if constexpr (MAX_T > 4) {
+        if (k_pairs == 4) {
 #pragma unroll
-        for (int kp = 0; kp < 3; ++kp) {
-            RawWT ru_cur = load_w(up, kp);
-            __builtin_amdgcn_sched_barrier(0);
-            accum_w(rg_cur, y_cur, acc_g);
-            __builtin_amdgcn_sched_barrier(0);
+            for (int kp = 0; kp < 3; ++kp) {
+                RawWT ru_cur = load_w(up, kp);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w_stream(rg_cur, kp, acc_g);
+                __builtin_amdgcn_sched_barrier(0);
 
-            RawWT rg_nxt = load_w(gp, kp + 1);
-            RawYT y_nxt[MAX_T];
-            load_y_all(kp + 1, y_nxt);
-            __builtin_amdgcn_sched_barrier(0);
-            accum_w(ru_cur, y_cur, acc_u);
-            __builtin_amdgcn_sched_barrier(0);
+                RawWT rg_nxt = load_w(gp, kp + 1);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w_stream(ru_cur, kp, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
 
-            rg_cur = rg_nxt;
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                y_cur[t] = y_nxt[t];
+                rg_cur = rg_nxt;
             }
-        }
-        RawWT ru_last = load_w(up, 3);
-        __builtin_amdgcn_sched_barrier(0);
-        accum_w(rg_cur, y_cur, acc_g);
-        __builtin_amdgcn_sched_barrier(0);
-        accum_w(ru_last, y_cur, acc_u);
-    } else {
+            RawWT ru_last = load_w(up, 3);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_w_stream(rg_cur, 3, acc_g);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_w_stream(ru_last, 3, acc_u);
+        } else {
 #pragma unroll 2
-        for (int kp = 0; kp < k_pairs - 1; ++kp) {
-            RawWT ru_cur = load_w(up, kp);
+            for (int kp = 0; kp < k_pairs - 1; ++kp) {
+                RawWT ru_cur = load_w(up, kp);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w_stream(rg_cur, kp, acc_g);
+                __builtin_amdgcn_sched_barrier(0);
+
+                RawWT rg_nxt = load_w(gp, kp + 1);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w_stream(ru_cur, kp, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
+
+                rg_cur = rg_nxt;
+            }
+            RawWT ru_last = load_w(up, k_pairs - 1);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_w_stream(rg_cur, k_pairs - 1, acc_g);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_w_stream(ru_last, k_pairs - 1, acc_u);
+        }
+    } else {
+        RawYT y_cur[MAX_T];
+        load_y_all(0, y_cur);
+
+        if (k_pairs == 4) {
+#pragma unroll
+            for (int kp = 0; kp < 3; ++kp) {
+                RawWT ru_cur = load_w(up, kp);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w(rg_cur, y_cur, acc_g);
+                __builtin_amdgcn_sched_barrier(0);
+
+                RawWT rg_nxt = load_w(gp, kp + 1);
+                RawYT y_nxt[MAX_T];
+                load_y_all(kp + 1, y_nxt);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w(ru_cur, y_cur, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
+
+                rg_cur = rg_nxt;
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    y_cur[t] = y_nxt[t];
+                }
+            }
+            RawWT ru_last = load_w(up, 3);
             __builtin_amdgcn_sched_barrier(0);
             accum_w(rg_cur, y_cur, acc_g);
             __builtin_amdgcn_sched_barrier(0);
+            accum_w(ru_last, y_cur, acc_u);
+        } else {
+#pragma unroll 2
+            for (int kp = 0; kp < k_pairs - 1; ++kp) {
+                RawWT ru_cur = load_w(up, kp);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w(rg_cur, y_cur, acc_g);
+                __builtin_amdgcn_sched_barrier(0);
 
-            RawWT rg_nxt = load_w(gp, kp + 1);
-            RawYT y_nxt[MAX_T];
-            load_y_all(kp + 1, y_nxt);
-            __builtin_amdgcn_sched_barrier(0);
-            accum_w(ru_cur, y_cur, acc_u);
-            __builtin_amdgcn_sched_barrier(0);
+                RawWT rg_nxt = load_w(gp, kp + 1);
+                RawYT y_nxt[MAX_T];
+                load_y_all(kp + 1, y_nxt);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_w(ru_cur, y_cur, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
 
-            rg_cur = rg_nxt;
+                rg_cur = rg_nxt;
 #pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                y_cur[t] = y_nxt[t];
+                for (int t = 0; t < MAX_T; ++t) {
+                    y_cur[t] = y_nxt[t];
+                }
             }
+            RawWT ru_last = load_w(up, k_pairs - 1);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_w(rg_cur, y_cur, acc_g);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_w(ru_last, y_cur, acc_u);
         }
-        RawWT ru_last = load_w(up, k_pairs - 1);
-        __builtin_amdgcn_sched_barrier(0);
-        accum_w(rg_cur, y_cur, acc_g);
-        __builtin_amdgcn_sched_barrier(0);
-        accum_w(ru_last, y_cur, acc_u);
     }
 
 #pragma unroll
@@ -1397,7 +1481,84 @@ static __global__ void moe_down_dedup_4w2r_swpipe_k(
         }
     };
 
-    if (n_pairs_k == 1) {
+    auto load_y_one = [&](int kbx_clamped, int t) __attribute__((always_inline)) {
+        const block_q8_1 * yb = glu_dedup_q8_1 + ((size_t) u * MAX_T + t) * nblk_in + kbx_clamped * 8;
+        if constexpr (type_down == GGML_TYPE_Q6_K) {
+            return load_y_q6k_lane(yb, sub);
+        } else {
+            return load_y_kquant_lane(yb, sub);
+        }
+    };
+
+    auto accum_row_stream = [&](const RawWT & rw, int kbx_clamped, bool valid_k, float (&acc)[MAX_T]) __attribute__((always_inline)) {
+        if (!valid_k) {
+            return;
+        }
+        if constexpr (type_down == GGML_TYPE_Q5_K) {
+            const UnpackedQ5K uw = unpack_q5k_lane(rw, sub);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if ((EXACT_T || t < T) && (tok_mask & (1u << t))) {
+                    acc[t] += dot_q5k_reg(uw, load_y_one(kbx_clamped, t));
+                }
+            }
+        } else if constexpr (type_down == GGML_TYPE_Q4_K) {
+            const UnpackedQ4K uw = unpack_q4k_lane(rw, sub);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if ((EXACT_T || t < T) && (tok_mask & (1u << t))) {
+                    acc[t] += dot_q4k_reg(uw, load_y_one(kbx_clamped, t));
+                }
+            }
+        } else {
+            const UnpackedQ6K uw = unpack_q6k_lane(rw, sub);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if ((EXACT_T || t < T) && (tok_mask & (1u << t))) {
+                    acc[t] += dot_q6k_reg(uw, load_y_one(kbx_clamped, t));
+                }
+            }
+        }
+    };
+
+    if constexpr (MAX_T > 4) {
+        if (n_pairs_k == 1) {
+            const int  kbx0  = min(half_id, n_super - 1);
+            const bool val_k = (half_id < n_super);
+            const RawWT rw0  = load_w(rp0, kbx0);
+            const RawWT rw1  = load_w(rp1, kbx0);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_row_stream(rw0, kbx0, val_k, acc0);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_row_stream(rw1, kbx0, val_k, acc1);
+        } else {
+            RawWT rw0_cur = load_w(rp0, min(half_id, n_super - 1));
+#pragma unroll 2
+            for (int kp = 0; kp < n_pairs_k - 1; ++kp) {
+                const int  kbx_cur = min(2 * kp + half_id, n_super - 1);
+                const bool vk_cur  = (2 * kp + half_id < n_super);
+                RawWT rw1_cur = load_w(rp1, kbx_cur);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_row_stream(rw0_cur, kbx_cur, vk_cur, acc0);
+                __builtin_amdgcn_sched_barrier(0);
+
+                const int kbx_nxt = min(2 * (kp + 1) + half_id, n_super - 1);
+                RawWT rw0_nxt = load_w(rp0, kbx_nxt);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_row_stream(rw1_cur, kbx_cur, vk_cur, acc1);
+                __builtin_amdgcn_sched_barrier(0);
+
+                rw0_cur = rw0_nxt;
+            }
+            const int  kbx_last = min(2 * (n_pairs_k - 1) + half_id, n_super - 1);
+            const bool vk_last  = (2 * (n_pairs_k - 1) + half_id < n_super);
+            RawWT rw1_last = load_w(rp1, kbx_last);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_row_stream(rw0_cur, kbx_last, vk_last, acc0);
+            __builtin_amdgcn_sched_barrier(0);
+            accum_row_stream(rw1_last, kbx_last, vk_last, acc1);
+        }
+    } else if (n_pairs_k == 1) {
         const int  kbx0  = min(half_id, n_super - 1);
         const bool val_k = (half_id < n_super);
         const RawWT rw0  = load_w(rp0, kbx0);
@@ -1998,6 +2159,61 @@ static __global__ void dense_q4_4w_swpipe_k(
     float acc_g[MAX_T] = {0.0f};
 
     if constexpr (HAS_GATE) {
+        if constexpr (MAX_T > 4) {
+            // Stream L0-resident y_q8_1 on the fly to eliminate 80-VGPR y_cur[8]+y_nxt[8] bloat
+            auto accum_stream = [&](const RawLaneQ4<VDR> & rw, int it, float (&acc)[MAX_T]) __attribute__((always_inline)) {
+                const UnpackedQ4<VDR> wu = unpack_q4_lane<QTYPE, VDR>(rw);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (EXACT_T || t < T) {
+                        const RawYQ4<VDR> yv = load_y_q4_lane<VDR>(y_q8_1 + t * nblk_y + it * blks_per_step, lane);
+                        acc[t] += dot_q4_reg<QTYPE, VDR>(wu, yv);
+                    }
+                }
+            };
+            RawLaneQ4<VDR> u_cur = load_q4_lane<QTYPE, VDR>(up_row, 0, lane);
+            if (n_chunks == 4) {
+#pragma unroll
+                for (int it = 0; it < 3; ++it) {
+                    RawLaneQ4<VDR> g_cur = load_q4_lane<QTYPE, VDR>(g_row, it, lane);
+                    __builtin_amdgcn_sched_barrier(0);
+                    accum_stream(u_cur, it, acc_u);
+                    __builtin_amdgcn_sched_barrier(0);
+
+                    RawLaneQ4<VDR> u_nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                    __builtin_amdgcn_sched_barrier(0);
+                    accum_stream(g_cur, it, acc_g);
+                    __builtin_amdgcn_sched_barrier(0);
+
+                    u_cur = u_nxt;
+                }
+                RawLaneQ4<VDR> g_last = load_q4_lane<QTYPE, VDR>(g_row, 3, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_stream(u_cur, 3, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_stream(g_last, 3, acc_g);
+            } else {
+#pragma unroll 2
+                for (int it = 0; it < n_chunks - 1; ++it) {
+                    RawLaneQ4<VDR> g_cur = load_q4_lane<QTYPE, VDR>(g_row, it, lane);
+                    __builtin_amdgcn_sched_barrier(0);
+                    accum_stream(u_cur, it, acc_u);
+                    __builtin_amdgcn_sched_barrier(0);
+
+                    RawLaneQ4<VDR> u_nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                    __builtin_amdgcn_sched_barrier(0);
+                    accum_stream(g_cur, it, acc_g);
+                    __builtin_amdgcn_sched_barrier(0);
+
+                    u_cur = u_nxt;
+                }
+                RawLaneQ4<VDR> g_last = load_q4_lane<QTYPE, VDR>(g_row, n_chunks - 1, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_stream(u_cur, n_chunks - 1, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
+                accum_stream(g_last, n_chunks - 1, acc_g);
+            }
+        } else {
         // Gate <-> Up Ping-Pong SW-Pipeline: halves live weight VGPRs (168 -> ~88 VGPR at M=3 -> 16w/SIMD!)
         auto load_y_it = [&](int it, RawYQ4<VDR> (&yv)[MAX_T]) __attribute__((always_inline)) {
 #pragma unroll
@@ -2072,6 +2288,53 @@ static __global__ void dense_q4_4w_swpipe_k(
             accum_one(u_cur, y_cur, acc_u);
             __builtin_amdgcn_sched_barrier(0);
             accum_one(g_last, y_cur, acc_g);
+        }
+        }
+    } else if constexpr (MAX_T > 4) {
+        // Weight-only SW-pipeline + L0-resident y stream: cuts 191 -> ~92 VGPRs at T=8
+        auto compute_stream = [&](const RawLaneQ4<VDR> & u, int it) __attribute__((always_inline)) {
+            const UnpackedQ4<VDR> uw = unpack_q4_lane<QTYPE, VDR>(u);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (EXACT_T || t < T) {
+                    const RawYQ4<VDR> yv = load_y_q4_lane<VDR>(y_q8_1 + t * nblk_y + it * blks_per_step, lane);
+                    acc_u[t] += dot_q4_reg<QTYPE, VDR>(uw, yv);
+                }
+            }
+        };
+        RawLaneQ4<VDR> cur = load_q4_lane<QTYPE, VDR>(up_row, 0, lane);
+        if (n_chunks == 1) {
+            compute_stream(cur, 0);
+        } else if (n_chunks == 4) {
+#pragma unroll
+            for (int it = 0; it < 3; ++it) {
+                RawLaneQ4<VDR> nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_stream(cur, it);
+                __builtin_amdgcn_sched_barrier(0);
+                cur = nxt;
+            }
+            compute_stream(cur, 3);
+        } else if (n_chunks == 8) {
+#pragma unroll
+            for (int it = 0; it < 7; ++it) {
+                RawLaneQ4<VDR> nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_stream(cur, it);
+                __builtin_amdgcn_sched_barrier(0);
+                cur = nxt;
+            }
+            compute_stream(cur, 7);
+        } else {
+#pragma unroll 4
+            for (int it = 0; it < n_chunks - 1; ++it) {
+                RawLaneQ4<VDR> nxt = load_q4_lane<QTYPE, VDR>(up_row, it + 1, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_stream(cur, it);
+                __builtin_amdgcn_sched_barrier(0);
+                cur = nxt;
+            }
+            compute_stream(cur, n_chunks - 1);
         }
     } else {
         struct StepPack {
@@ -2801,6 +3064,133 @@ static __global__ void hc_up_pre_gated_swpipe_k(
                 dst[(size_t) t * sd1 + e] = scale * fmaf(x0, g0, fmaf(x1, g1, fmaf(x2, g2, x3 * g3)));
             }
         }
+    }
+#else
+    GGML_UNUSED_VARS(w_up, lo_f32, xn_3d, dst, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+#endif
+}
+
+// Cooperative-LDS HC Up-Projection + Gated Stream Mix for T = 2..8:
+// - 4 waves/CTA cooperatively quantize lo_f32[0..T-1] ONCE into 1.5-3 KiB bank-conflict-free LDS
+// - Each wave processes 2 embd columns (256 CTAs = 1024 waves -> 8x fewer SiLU+Q8_1 passes!)
+// - Fuses stream accumulation directly into sum[MAX_T], dropping gate_val[4][MAX_T] (-24 VGPRs)
+template <ggml_type QTYPE, bool APPLY_SILU, int MAX_T, bool EXACT_T>
+__launch_bounds__(128)
+static __global__ void hc_up_pre_gated_lds_swpipe_k(
+        const uint8_t * __restrict__ w_up,
+        const float   * __restrict__ lo_f32,
+        const float   * __restrict__ xn_3d,
+        float         * __restrict__ dst,
+        const int32_t n_embd,
+        const int32_t T,
+        const size_t  row_bytes,
+        const size_t  stride_col_lo,
+        const size_t  sx1,
+        const size_t  sx2,
+        const size_t  sd1,
+        const float   scale) {
+#if GFX1151_SWPIPE_DEV
+    __shared__ int      sm_u0[MAX_T][32];
+    __shared__ int      sm_u1[MAX_T][32];
+    __shared__ uint32_t sm_ds[MAX_T][32];
+
+    const int lane   = threadIdx.x;
+    const int wave   = threadIdx.y;
+    const int e0     = (blockIdx.x * 4 + wave) * 2;
+    const int n_t    = EXACT_T ? MAX_T : T;
+
+    auto load_rc = [&](int e, int c) __attribute__((always_inline)) {
+        const uint8_t * rp = w_up + (size_t) (c * n_embd + e) * row_bytes;
+        if constexpr (QTYPE == GGML_TYPE_Q8_0) {
+            return load_q8_0_lane<true>(rp, 0, lane);
+        } else {
+            return load_q4_lane<QTYPE, 1, true>(rp, 0, lane);
+        }
+    };
+
+    const bool has_e0 = (e0 < n_embd);
+    const bool has_e1 = (e0 + 1 < n_embd);
+
+    // Issue first weight fetch before LDS quantize to overlap DRAM latency with SiLU+Q8_1
+    auto w_cur = load_rc(has_e0 ? e0 : 0, 0);
+
+    for (int t = wave; t < n_t; t += 4) {
+        int u0, u1;
+        uint32_t ds;
+        quantize_k256_lane_reg<QTYPE, APPLY_SILU>(lo_f32 + (size_t) t * stride_col_lo, lane, u0, u1, ds);
+        sm_u0[t][lane] = u0;
+        sm_u1[t][lane] = u1;
+        sm_ds[t][lane] = ds;
+    }
+    __syncthreads();
+
+    if (!has_e0) {
+        return;
+    }
+
+    auto run_one_e = [&](int e, decltype(w_cur) & w0, bool prefetch_next_e, int next_e) __attribute__((always_inline)) {
+        float sum[MAX_T] = {0.0f};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            decltype(w_cur) w_nxt;
+            if (c + 1 < 4) {
+                w_nxt = load_rc(e, c + 1);
+            } else if (prefetch_next_e) {
+                w_nxt = load_rc(next_e, 0);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            if constexpr (QTYPE == GGML_TYPE_Q8_0) {
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (EXACT_T || t < T) {
+                        RawYQ8_0 y;
+                        y.u0 = sm_u0[t][lane];
+                        y.u1 = sm_u1[t][lane];
+                        half2 hds;
+                        __builtin_memcpy(&hds, &sm_ds[t][lane], 4);
+                        y.d8 = __low2half(hds);
+                        const float gv = w32_sum(dot_q8_0_reg(w0, y));
+                        if (lane == 0) {
+                            const float xc = xn_3d[(size_t) t * sx2 + (size_t) c * sx1 + e];
+                            sum[t] = fmaf(xc, fast_sigmoid_f32(gv), sum[t]);
+                        }
+                    }
+                }
+            } else {
+                const UnpackedQ4<1> wu = unpack_q4_lane<QTYPE, 1>(w0);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (EXACT_T || t < T) {
+                        RawYQ4<1> y;
+                        y.u_lo[0] = sm_u0[t][lane];
+                        y.u_hi[0] = sm_u1[t][lane];
+                        y.ds_raw  = sm_ds[t][lane];
+                        const float gv = w32_sum(dot_q4_reg<QTYPE, 1>(wu, y));
+                        if (lane == 0) {
+                            const float xc = xn_3d[(size_t) t * sx2 + (size_t) c * sx1 + e];
+                            sum[t] = fmaf(xc, fast_sigmoid_f32(gv), sum[t]);
+                        }
+                    }
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            if (c + 1 < 4 || prefetch_next_e) {
+                w0 = w_nxt;
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (EXACT_T || t < T) {
+                    dst[(size_t) t * sd1 + e] = scale * sum[t];
+                }
+            }
+        }
+    };
+
+    run_one_e(e0, w_cur, has_e1, e0 + 1);
+    if (has_e1) {
+        run_one_e(e0 + 1, w_cur, false, 0);
     }
 #else
     GGML_UNUSED_VARS(w_up, lo_f32, xn_3d, dst, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
@@ -4086,24 +4476,41 @@ static void dispatch_hc_up_pre_gated_t(
     const size_t  sx1           = xn_3d->nb[1] / sizeof(float);
     const size_t  sx2           = xn_3d->nb[2] / sizeof(float);
     const size_t  sd1           = dst->nb[1] / sizeof(float);
-    const dim3    grid(static_cast<unsigned>((n_embd + 3) / 4), 1, 1);
     const dim3    block(32, 4, 1);
     const uint8_t * wp = static_cast<const uint8_t *>(w_up->data);
     const float *   lp = static_cast<const float *>(lo_in->data);
     const float *   xp = static_cast<const float *>(xn_3d->data);
     float *         dp = static_cast<float *>(dst->data);
-    if (w_up->type == GGML_TYPE_Q8_0) {
-        hc_up_pre_gated_swpipe_k<GGML_TYPE_Q8_0, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
-            wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
-    } else if (w_up->type == GGML_TYPE_Q4_0) {
-        hc_up_pre_gated_swpipe_k<GGML_TYPE_Q4_0, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
-            wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
-    } else if (w_up->type == GGML_TYPE_MXFP4) {
-        hc_up_pre_gated_swpipe_k<GGML_TYPE_MXFP4, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
-            wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
-    } else if (w_up->type == GGML_TYPE_IQ4_NL) {
-        hc_up_pre_gated_swpipe_k<GGML_TYPE_IQ4_NL, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
-            wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+    if constexpr (MAX_T == 1) {
+        const dim3 grid(static_cast<unsigned>((n_embd + 3) / 4), 1, 1);
+        if (w_up->type == GGML_TYPE_Q8_0) {
+            hc_up_pre_gated_swpipe_k<GGML_TYPE_Q8_0, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        } else if (w_up->type == GGML_TYPE_Q4_0) {
+            hc_up_pre_gated_swpipe_k<GGML_TYPE_Q4_0, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        } else if (w_up->type == GGML_TYPE_MXFP4) {
+            hc_up_pre_gated_swpipe_k<GGML_TYPE_MXFP4, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        } else if (w_up->type == GGML_TYPE_IQ4_NL) {
+            hc_up_pre_gated_swpipe_k<GGML_TYPE_IQ4_NL, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        }
+    } else {
+        const dim3 grid(static_cast<unsigned>((n_embd + 7) / 8), 1, 1);
+        if (w_up->type == GGML_TYPE_Q8_0) {
+            hc_up_pre_gated_lds_swpipe_k<GGML_TYPE_Q8_0, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        } else if (w_up->type == GGML_TYPE_Q4_0) {
+            hc_up_pre_gated_lds_swpipe_k<GGML_TYPE_Q4_0, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        } else if (w_up->type == GGML_TYPE_MXFP4) {
+            hc_up_pre_gated_lds_swpipe_k<GGML_TYPE_MXFP4, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        } else if (w_up->type == GGML_TYPE_IQ4_NL) {
+            hc_up_pre_gated_lds_swpipe_k<GGML_TYPE_IQ4_NL, APPLY_SILU, MAX_T, EXACT_T><<<grid, block, 0, stream>>>(
+                wp, lp, xp, dp, n_embd, T, row_bytes, stride_col_lo, sx1, sx2, sd1, scale);
+        }
     }
 }
 
@@ -4405,6 +4812,8 @@ bool ggml_cuda_gfx1151_swpipe_mul_mat(
         swpipe1151::dispatch_dense_swpipe_t<false, 3, true>(src0, nullptr, y_ptr, dst, out_scale, T, stream);
     } else if (T == 4) {
         swpipe1151::dispatch_dense_swpipe_t<false, 4, true>(src0, nullptr, y_ptr, dst, out_scale, T, stream);
+    } else if (T == 8) {
+        swpipe1151::dispatch_dense_swpipe_t<false, 8, true>(src0, nullptr, y_ptr, dst, out_scale, T, stream);
     } else {
         swpipe1151::dispatch_dense_swpipe_t<false, 8, false>(src0, nullptr, y_ptr, dst, out_scale, T, stream);
     }
@@ -4889,12 +5298,14 @@ bool ggml_cuda_gfx1151_swpipe_hc_up_pre_gated(
         else if (Ti == 2) swpipe1151::dispatch_hc_up_pre_gated_t<true, 2, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else if (Ti == 3) swpipe1151::dispatch_hc_up_pre_gated_t<true, 3, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else if (Ti == 4) swpipe1151::dispatch_hc_up_pre_gated_t<true, 4, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
+        else if (Ti == 8) swpipe1151::dispatch_hc_up_pre_gated_t<true, 8, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else              swpipe1151::dispatch_hc_up_pre_gated_t<true, 8, false>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
     } else {
         if (Ti == 1)      swpipe1151::dispatch_hc_up_pre_gated_t<false, 1, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else if (Ti == 2) swpipe1151::dispatch_hc_up_pre_gated_t<false, 2, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else if (Ti == 3) swpipe1151::dispatch_hc_up_pre_gated_t<false, 3, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else if (Ti == 4) swpipe1151::dispatch_hc_up_pre_gated_t<false, 4, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
+        else if (Ti == 8) swpipe1151::dispatch_hc_up_pre_gated_t<false, 8, true>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
         else              swpipe1151::dispatch_hc_up_pre_gated_t<false, 8, false>(w_up, lo_in, xn_3d, dst, scale, Ti, stream);
     }
     return true;
@@ -4978,6 +5389,8 @@ bool ggml_cuda_gfx1151_swpipe_mul_mat_swiglu(
         swpipe1151::dispatch_dense_swpipe_t<true, 3, true>(src0_up, src0_gate, y_ptr, dst, 1.0f, T, stream);
     } else if (T == 4) {
         swpipe1151::dispatch_dense_swpipe_t<true, 4, true>(src0_up, src0_gate, y_ptr, dst, 1.0f, T, stream);
+    } else if (T == 8) {
+        swpipe1151::dispatch_dense_swpipe_t<true, 8, true>(src0_up, src0_gate, y_ptr, dst, 1.0f, T, stream);
     } else {
         swpipe1151::dispatch_dense_swpipe_t<true, 8, false>(src0_up, src0_gate, y_ptr, dst, 1.0f, T, stream);
     }
@@ -5163,6 +5576,10 @@ bool ggml_cuda_gfx1151_swpipe_moe_glu_down(
             w_down, down, dst_reduced, T, n_exp_used, stream);
     } else if (T == 4) {
         swpipe1151::launch_moe_gu_and_down_t<4, true>(
+            ctx, w_up, w_gate, hot_arena, hot_slots, y_ptr, d_tab.get(), nullptr,
+            w_down, down, dst_reduced, T, n_exp_used, stream);
+    } else if (T == 8) {
+        swpipe1151::launch_moe_gu_and_down_t<8, true>(
             ctx, w_up, w_gate, hot_arena, hot_slots, y_ptr, d_tab.get(), nullptr,
             w_down, down, dst_reduced, T, n_exp_used, stream);
     } else {

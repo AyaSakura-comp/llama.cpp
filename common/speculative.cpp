@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-hybrid.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -200,6 +201,10 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
+    // optional hybrid prompt-lookup copy + adaptive depth controller owned by common_speculative
+    common_spec_hybrid_state * hybrid = nullptr;
+    std::vector<bool>          held_stop;
+
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
 
     virtual ~common_speculative_impl() = default;
@@ -356,7 +361,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        std::vector<bool>    drafting(n_seq);
+        std::vector<int32_t> eff_n_max(n_seq, params.n_max);
+        held_stop.assign(n_seq, false);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -367,6 +374,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            if (hybrid && hybrid->cfg.adaptive_depth) {
+                eff_n_max[seq_id] = hybrid->adaptive_neural_cap((size_t) seq_id, params.n_max);
+            }
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -1779,6 +1789,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.push_back((llama_token) row[predecessor]);
             }
 
+            if (hybrid && hybrid->cfg.adaptive_depth) {
+                const int32_t cap = hybrid->adaptive_neural_cap((size_t) seq_id, params.n_max);
+                if ((int32_t) result.size() > cap) {
+                    result.resize((size_t) cap);
+                    if (dp.result_q && (int32_t) dp.result_q->size() > cap) {
+                        dp.result_q->resize((size_t) cap);
+                    }
+                }
+            }
+
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
                 if (sample) {
@@ -1913,6 +1933,16 @@ public:
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            if (hybrid && hybrid->cfg.adaptive_depth) {
+                const int32_t cap = hybrid->adaptive_neural_cap((size_t) seq_id, params.n_max);
+                if ((int32_t) result.size() > cap) {
+                    result.resize((size_t) cap);
+                    if (dp.result_q && (int32_t) dp.result_q->size() > cap) {
+                        dp.result_q->resize((size_t) cap);
+                    }
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -2249,7 +2279,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        std::vector<bool>    drafting(n_seq);
+        std::vector<int32_t> eff_n_max(n_seq, params.n_max);
+        held_stop.assign(n_seq, false);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2260,6 +2292,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            if (hybrid && hybrid->cfg.adaptive_depth) {
+                eff_n_max[seq_id] = hybrid->adaptive_neural_cap((size_t) seq_id, params.n_max);
+            }
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2355,7 +2390,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (hybrid && hybrid->should_hold_stop((size_t) seq_id, result, eff_n_max[seq_id])) {
+                    held_stop[seq_id] = true;
+                    hybrid->stats.n_hold_saved += (size_t) std::max<int32_t>(0, eff_n_max[seq_id] - (int32_t) result.size());
+                    drafting[seq_id] = false;
+                    n_drafting--;
+                    continue;
+                }
+
+                if (eff_n_max[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2887,7 +2930,24 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    common_spec_hybrid_state hybrid;
 };
+
+static bool common_speculative_is_neural(common_speculative_type type) {
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -3056,6 +3116,10 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
         }
     }
 
+    if (spec->hybrid.enabled && std::any_of(spec->types.begin(), spec->types.end(), common_speculative_is_neural)) {
+        n_max = std::max(n_max, std::max(0, spec->hybrid.max_copy));
+    }
+
     return n_max;
 }
 
@@ -3066,8 +3130,14 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
         return n_max;
     }
 
+    bool has_neural = false;
     for (const auto & impl : spec->impls) {
         n_max = std::max(n_max, std::max(0, impl->n_max));
+        has_neural = has_neural || common_speculative_is_neural(impl->type);
+    }
+
+    if (spec->hybrid.cfg.enabled && has_neural) {
+        n_max = std::max(n_max, std::max(0, spec->hybrid.cfg.max_copy));
     }
 
     return n_max;
@@ -3488,7 +3558,35 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .hybrid      = */ {},
     });
+
+    {
+        static_assert(std::is_same_v<llama_token, int32_t>);
+        common_spec_hybrid_config hcfg;
+        hcfg.enabled        = params.hybrid.enabled;
+        hcfg.max_copy       = params.hybrid.max_copy;
+        hcfg.enter_match    = params.hybrid.enter_match;
+        hcfg.copy_agree     = params.hybrid.copy_agree;
+        hcfg.copy_tail      = params.hybrid.copy_tail;
+        hcfg.resume_match   = params.hybrid.resume_match;
+        hcfg.resume_reach   = params.hybrid.resume_reach;
+        hcfg.copy_hold      = params.hybrid.copy_hold;
+        hcfg.adaptive_depth = params.hybrid.adaptive_depth;
+        hcfg.adaptive_min   = params.hybrid.adaptive_min;
+        result->hybrid.init(hcfg, n_seq);
+        if (hcfg.enabled || hcfg.adaptive_depth) {
+            for (auto & impl : result->impls) {
+                if (common_speculative_is_neural(impl->type)) {
+                    impl->hybrid = &result->hybrid;
+                }
+            }
+            SPC_INF("hybrid speculative copy=%s (max_copy=%d, enter_match=%d, agree=%d, tail=%d, resume=%d/%d, hold=%d), adaptive_depth=%s\n",
+                    hcfg.enabled ? "on" : "off", hcfg.max_copy, hcfg.enter_match, hcfg.copy_agree,
+                    (int) hcfg.copy_tail, hcfg.resume_match, hcfg.resume_reach, (int) hcfg.copy_hold,
+                    hcfg.adaptive_depth ? "on" : "off");
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -3540,6 +3638,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    if (spec->hybrid.cfg.enabled || spec->hybrid.cfg.adaptive_depth) {
+        spec->hybrid.begin((size_t) seq_id);
+    }
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -3585,9 +3687,40 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
+        const bool use_hybrid = common_speculative_is_neural(impl->type) && spec->hybrid.cfg.enabled;
+        if (use_hybrid) {
+            impl->held_stop.assign(dparams.size(), false);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (dp.drafting && dp.prompt != nullptr) {
+                    spec->hybrid.prepare_prefix((size_t) seq_id, *dp.prompt, dp.id_last, dp.n_max);
+                }
+            }
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
+            if (use_hybrid) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                    auto & dp = dparams[seq_id];
+                    if (!dp.drafting || dp.prompt == nullptr) {
+                        continue;
+                    }
+                    const bool stopped_by_hold = (size_t) seq_id < impl->held_stop.size() && impl->held_stop[seq_id];
+                    if (spec->hybrid.finalize((size_t) seq_id, *dp.result, dp.n_max, stopped_by_hold) && dp.result_q) {
+                        dp.result_q->clear();
+                    }
+                }
+            } else if (common_speculative_is_neural(impl->type) && spec->hybrid.cfg.adaptive_depth) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                    auto & dp = dparams[seq_id];
+                    if (dp.drafting && (size_t) seq_id < spec->hybrid.seqs.size()) {
+                        spec->hybrid.seqs[seq_id].last_was_copy = false;
+                        spec->hybrid.seqs[seq_id].last_neural_n = (int32_t) dp.result->size();
+                    }
+                }
+            }
             impl->n_call_draft++;
         }
 
@@ -3679,6 +3812,10 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         impl->n_call_accept++;
     }
 
+    if (spec->hybrid.cfg.enabled || spec->hybrid.cfg.adaptive_depth) {
+        spec->hybrid.on_accept((size_t) seq_id, n_accepted);
+    }
+
     // accept with the rest of the implementations, using is_other == true
     for (auto & impl_other : spec->impls) {
         if (impl_other.get() != impl) {
@@ -3755,5 +3892,12 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_stats.c_str(),
                 str_perf.c_str());
+    }
+
+    if (spec->hybrid.cfg.enabled) {
+        const auto & hs = spec->hybrid.stats;
+        SPC_INF("hybrid copy stats: prefix=%zu (disagree=%zu), tail=%zu, resume=%zu, copy_tokens=%zu, hold_saved=%zu\n",
+                hs.n_prefix_copy, hs.n_prefix_reject, hs.n_tail_copy, hs.n_resume_copy,
+                hs.n_copy_tokens, hs.n_hold_saved);
     }
 }

@@ -1253,6 +1253,7 @@ struct decode_params {
     int64_t m_nb1, m_nb3;
     int nq, nkv, n_head, n_head_kv, n_stream, ne13, ne23, ne33;
     int cap, n_splits;
+    int o_nq_stride, q_offset;
     float scale;
 };
 
@@ -1811,7 +1812,7 @@ static __global__ void qsa_decode_combine_gfx1151(const decode_params p) {
     }
 
     const float inv = (l_sum > 0.0f) ? __builtin_amdgcn_rcpf(l_sum) : 0.0f;
-    p.o[(((int64_t) stream * p.nq + tok) * p.n_head + head) * D + d] = acc * inv;
+    p.o[(((int64_t) stream * p.o_nq_stride + (p.q_offset + tok)) * p.n_head + head) * D + d] = acc * inv;
 #else
     GGML_UNUSED(p);
     NO_DEVICE_CODE;
@@ -1885,96 +1886,113 @@ bool ggml_cuda_flash_attn_ext_gfx1151_sparse(ggml_backend_cuda_context & ctx, gg
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const bool vec8 = (nkv % 8 == 0) && (s31 % 8 == 0) && (s33 % 8 == 0) && (((uintptr_t) mask->data) % 16 == 0);
 
-    // Decode path (nq <= 4): sparse gather + Split-K (union KV sharing for nq = 2..4!)
-    if (nq <= 4) {
+    // Decode / speculative-verify path (nq <= 32): sparse gather + Split-K across full 40 CUs.
+    // For nq = 5..32 (DFlash2 d=7 or Hybrid Copy T<=32), tile into <=4-query union chunks
+    // so we never fall back to the 2-WG prefill kernel (which leaves 38/40 CUs idle!).
+    if (nq <= 32) {
         if (nkv < 2048 || n_kv_max_query >= nkv) {
             return false; // small KV: existing tile/mma dense kernel is already tiny
         }
-        const bool use_multiq = (nq >= 2 && nq <= 4 && vec8 && nkv < (1 << 24));
-        const int cap = use_multiq
-            ? (int) std::min<int64_t>(nkv, (int64_t) n_kv_max_query * nq)
+        const int max_chunk = std::min(nq, 4);
+        const bool can_multiq = (vec8 && nkv < (1 << 24));
+        const int max_cap = can_multiq
+            ? (int) std::min<int64_t>(nkv, (int64_t) n_kv_max_query * max_chunk)
             : (int) std::min<int64_t>(nkv, n_kv_max_query);
-        const size_t n_lists = use_multiq ? (size_t) ne33 : ((size_t) nq * ne33);
-
-        ggml_cuda_pool_alloc<int32_t> sparse_buf(ctx.pool(), n_lists * (size_t) cap + n_lists);
+        const size_t max_lists = can_multiq ? (size_t) ne33 : ((size_t) max_chunk * ne33);
+        ggml_cuda_pool_alloc<int32_t> sparse_buf(ctx.pool(), max_lists * (size_t) max_cap + max_lists);
         int32_t * indices = sparse_buf.get();
-        int32_t * counts  = indices + n_lists * (size_t) cap;
+        int32_t * counts  = indices + max_lists * (size_t) max_cap;
 
-        const dim3 cblk(256, 1, 1);
-        if (use_multiq) {
-            const dim3 cgrid(1, ne33, 1);
-            if (nq == 2) {
-                fa1151_qsa::compact_mask_gfx1151<2, false, true><<<cgrid, cblk, 0, stream>>>(
-                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
-            } else if (nq == 3) {
-                fa1151_qsa::compact_mask_gfx1151<3, false, true><<<cgrid, cblk, 0, stream>>>(
-                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
-            } else {
-                fa1151_qsa::compact_mask_gfx1151<4, false, true><<<cgrid, cblk, 0, stream>>>(
-                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
-            }
-        } else {
-            const dim3 cgrid(nq, ne33, 1);
-            if (vec8) {
-                fa1151_qsa::compact_mask_gfx1151<1, false, true><<<cgrid, cblk, 0, stream>>>(
-                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
-            } else {
-                fa1151_qsa::compact_mask_gfx1151<1, false, false><<<cgrid, cblk, 0, stream>>>(
-                    (const half *) mask->data, indices, counts, nkv, nq, cap, s31, s33);
-            }
-        }
-
-        // Choose n_splits to fill all 40 CUs (2*WGP count on RDNA3 where nsm reports WGPs) with >= 1.6 WGs/CU
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-        const int base_blocks = use_multiq ? (n_stream * n_hkv) : (nq * n_stream * n_hkv);
-        int n_splits = std::max(1, (4 * nsm + base_blocks - 1) / base_blocks);
-        const int max_splits = std::max(1, (cap + 63) / 64);
-        n_splits = std::min(n_splits, std::min(max_splits, 32));
+        const int max_splits_alloc = std::min(32, std::max(1, (max_cap + 63) / 64));
+        const size_t max_slots = (size_t) max_chunk * n_stream * n_hkv * max_splits_alloc;
+        const size_t max_acc_f = max_slots * fa1151_qsa::G * fa1151_qsa::D;
+        const size_t max_ml_f  = max_slots * fa1151_qsa::G * 2;
+        ggml_cuda_pool_alloc<float> scratch(ctx.pool(), max_acc_f + max_ml_f);
 
-        const size_t total_slots = (size_t) nq * n_stream * n_hkv * n_splits;
-        const size_t acc_floats  = total_slots * fa1151_qsa::G * fa1151_qsa::D;
-        const size_t ml_floats   = total_slots * fa1151_qsa::G * 2;
-        ggml_cuda_pool_alloc<float> scratch(ctx.pool(), acc_floats + ml_floats);
+        for (int q_off = 0; q_off < nq; q_off += 4) {
+            const int q_len = std::min(4, nq - q_off);
+            const bool use_multiq = (q_len >= 2 && can_multiq);
+            const int cap = use_multiq
+                ? (int) std::min<int64_t>(nkv, (int64_t) n_kv_max_query * q_len)
+                : (int) std::min<int64_t>(nkv, n_kv_max_query);
+            const half * mask_ptr = (const half *) ((const char *) mask->data + (int64_t) q_off * mask->nb[1]);
 
-        fa1151_qsa::decode_params dp{};
-        dp.q         = (const float *) Q->data;
-        dp.k         = (const half  *) K->data;
-        dp.v         = (const half  *) V->data;
-        dp.mask      = (const half  *) mask->data;
-        dp.indices   = indices;
-        dp.counts    = counts;
-        dp.part_acc  = scratch.get();
-        dp.part_ml   = scratch.get() + acc_floats;
-        dp.o         = (float *) dst->data;
-        dp.q_nb1     = Q->nb[1]; dp.q_nb2 = Q->nb[2]; dp.q_nb3 = Q->nb[3];
-        dp.k_nb1     = K->nb[1]; dp.k_nb2 = K->nb[2]; dp.k_nb3 = K->nb[3];
-        dp.v_nb1     = V->nb[1]; dp.v_nb2 = V->nb[2]; dp.v_nb3 = V->nb[3];
-        dp.m_nb1     = mask->nb[1]; dp.m_nb3 = mask->nb[3];
-        dp.nq        = nq;
-        dp.nkv       = nkv;
-        dp.n_head    = n_head;
-        dp.n_head_kv = n_hkv;
-        dp.n_stream  = n_stream;
-        dp.ne13      = (int) K->ne[3];
-        dp.ne23      = (int) V->ne[3];
-        dp.ne33      = ne33;
-        dp.cap       = cap;
-        dp.n_splits  = n_splits;
-        dp.scale     = scale;
-
-        if (use_multiq) {
-            const dim3 dgrid(n_splits, n_hkv, n_stream);
-            if (nq == 2) {
-                fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<2><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
-            } else if (nq == 3) {
-                fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<3><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+            const dim3 cblk(256, 1, 1);
+            if (use_multiq) {
+                const dim3 cgrid(1, ne33, 1);
+                if (q_len == 2) {
+                    fa1151_qsa::compact_mask_gfx1151<2, false, true><<<cgrid, cblk, 0, stream>>>(
+                        mask_ptr, indices, counts, nkv, q_len, cap, s31, s33);
+                } else if (q_len == 3) {
+                    fa1151_qsa::compact_mask_gfx1151<3, false, true><<<cgrid, cblk, 0, stream>>>(
+                        mask_ptr, indices, counts, nkv, q_len, cap, s31, s33);
+                } else {
+                    fa1151_qsa::compact_mask_gfx1151<4, false, true><<<cgrid, cblk, 0, stream>>>(
+                        mask_ptr, indices, counts, nkv, q_len, cap, s31, s33);
+                }
             } else {
-                fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<4><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+                const dim3 cgrid(q_len, ne33, 1);
+                if (vec8) {
+                    fa1151_qsa::compact_mask_gfx1151<1, false, true><<<cgrid, cblk, 0, stream>>>(
+                        mask_ptr, indices, counts, nkv, q_len, cap, s31, s33);
+                } else {
+                    fa1151_qsa::compact_mask_gfx1151<1, false, false><<<cgrid, cblk, 0, stream>>>(
+                        mask_ptr, indices, counts, nkv, q_len, cap, s31, s33);
+                }
             }
-        } else {
-            fa1151_qsa::qsa_decode_splitk_gfx1151<<<dim3(n_splits, n_hkv, nq * n_stream), dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+
+            // Choose n_splits to fill all 40 CUs (2*WGP count on RDNA3 where nsm reports WGPs) with >= 1.6 WGs/CU
+            const int base_blocks = use_multiq ? (n_stream * n_hkv) : (q_len * n_stream * n_hkv);
+            int n_splits = std::max(1, (4 * nsm + base_blocks - 1) / base_blocks);
+            const int max_splits = std::max(1, (cap + 63) / 64);
+            n_splits = std::min(n_splits, std::min(max_splits, 32));
+
+            const size_t total_slots = (size_t) q_len * n_stream * n_hkv * n_splits;
+            const size_t acc_floats  = total_slots * fa1151_qsa::G * fa1151_qsa::D;
+
+            fa1151_qsa::decode_params dp{};
+            dp.q           = (const float *) ((const char *) Q->data + (int64_t) q_off * Q->nb[1]);
+            dp.k           = (const half  *) K->data;
+            dp.v           = (const half  *) V->data;
+            dp.mask        = mask_ptr;
+            dp.indices     = indices;
+            dp.counts      = counts;
+            dp.part_acc    = scratch.get();
+            dp.part_ml     = scratch.get() + acc_floats;
+            dp.o           = (float *) dst->data;
+            dp.q_nb1       = Q->nb[1]; dp.q_nb2 = Q->nb[2]; dp.q_nb3 = Q->nb[3];
+            dp.k_nb1       = K->nb[1]; dp.k_nb2 = K->nb[2]; dp.k_nb3 = K->nb[3];
+            dp.v_nb1       = V->nb[1]; dp.v_nb2 = V->nb[2]; dp.v_nb3 = V->nb[3];
+            dp.m_nb1       = mask->nb[1]; dp.m_nb3 = mask->nb[3];
+            dp.nq          = q_len;
+            dp.nkv         = nkv;
+            dp.n_head      = n_head;
+            dp.n_head_kv   = n_hkv;
+            dp.n_stream    = n_stream;
+            dp.ne13        = (int) K->ne[3];
+            dp.ne23        = (int) V->ne[3];
+            dp.ne33        = ne33;
+            dp.cap         = cap;
+            dp.n_splits    = n_splits;
+            dp.o_nq_stride = nq;
+            dp.q_offset    = q_off;
+            dp.scale       = scale;
+
+            if (use_multiq) {
+                const dim3 dgrid(n_splits, n_hkv, n_stream);
+                if (q_len == 2) {
+                    fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<2><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+                } else if (q_len == 3) {
+                    fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<3><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+                } else {
+                    fa1151_qsa::qsa_decode_splitk_multiq_gfx1151<4><<<dgrid, dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+                }
+            } else {
+                fa1151_qsa::qsa_decode_splitk_gfx1151<<<dim3(n_splits, n_hkv, q_len * n_stream), dim3(fa1151_qsa::DEC_NT), 0, stream>>>(dp);
+            }
+            fa1151_qsa::qsa_decode_combine_gfx1151<<<dim3(n_head, q_len * n_stream), dim3(256), 0, stream>>>(dp);
         }
-        fa1151_qsa::qsa_decode_combine_gfx1151<<<dim3(n_head, nq * n_stream), dim3(256), 0, stream>>>(dp);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }

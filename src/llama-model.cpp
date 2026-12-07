@@ -2181,7 +2181,8 @@ void llama_model_base::load_tensors_flashhead() {
         return;
     }
     if (output == nullptr || output->buffer == nullptr) {
-        throw std::runtime_error("FlashHead: output tensor has no buffer");
+        // Sidecar draft models without their own LM head (e.g. DFlash2) share the target output head.
+        return;
     }
 
     ggml_context * meta_ctx_raw = nullptr;
