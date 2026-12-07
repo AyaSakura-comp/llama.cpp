@@ -1060,6 +1060,7 @@ static const ggml_backend_buffer_i ggml_backend_openvino_buffer_interface = {
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
     /* .cpy_tensor_n    = */ NULL,
+    /* .host_access     = */ NULL,
 };
 
 // Buffer type interface functions

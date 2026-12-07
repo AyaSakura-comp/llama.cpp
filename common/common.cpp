@@ -20,17 +20,20 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -2421,6 +2424,111 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+//
+// memory for state data
+//
+
+namespace {
+
+// smaller blocks come from the heap
+const size_t STATE_BLOCK_MIN = 4 * 1024 * 1024;
+
+struct state_block_pool {
+    std::mutex mutex;
+    // free blocks and their sizes, the oldest first
+    std::vector<std::pair<void *, size_t>> blocks;
+    // the sizes of the blocks that are in use
+    std::unordered_map<void *, size_t> sizes;
+    size_t n_bytes     = 0;
+    size_t n_bytes_max = 512ull * 1024 * 1024;
+
+    state_block_pool() {
+        const char * env = getenv("LLAMA_STATE_POOL_MIB");
+        if (env) {
+            n_bytes_max = (size_t) std::max(0, atoi(env)) * 1024 * 1024;
+        }
+    }
+};
+
+state_block_pool & state_pool() {
+    // not destroyed: state data can be released after the static objects are gone
+    static state_block_pool * pool = new state_block_pool();
+    return *pool;
+}
+
+}
+
+void * common_state_alloc(size_t n_bytes) {
+    if (n_bytes < STATE_BLOCK_MIN) {
+        return ::operator new(n_bytes);
+    }
+    auto & pool = state_pool();
+    void * ptr     = nullptr;
+    size_t n_block = 0;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        // the smallest free block that is large enough, but not a block of more than two times the size
+        size_t i_best = pool.blocks.size();
+        for (size_t i = 0; i < pool.blocks.size(); i++) {
+            const size_t n = pool.blocks[i].second;
+            if (n >= n_bytes && n / 2 <= n_bytes && (i_best == pool.blocks.size() || n <= pool.blocks[i_best].second)) {
+                i_best = i;
+            }
+        }
+        if (i_best < pool.blocks.size()) {
+            ptr     = pool.blocks[i_best].first;
+            n_block = pool.blocks[i_best].second;
+            pool.blocks.erase(pool.blocks.begin() + i_best);
+            pool.n_bytes -= n_block;
+            pool.sizes[ptr] = n_block;
+            return ptr;
+        }
+    }
+    // states of almost the same size share their blocks
+    const size_t n_step = 1024 * 1024;
+    n_block = (n_bytes + n_step - 1) / n_step * n_step;
+    ptr     = ::operator new(n_block);
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.sizes[ptr] = n_block;
+    }
+    return ptr;
+}
+
+void common_state_free(void * ptr, size_t n_bytes) {
+    if (ptr == nullptr) {
+        return;
+    }
+    if (n_bytes < STATE_BLOCK_MIN) {
+        ::operator delete(ptr);
+        return;
+    }
+    auto & pool = state_pool();
+    std::vector<void *> released;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        const auto it = pool.sizes.find(ptr);
+        GGML_ASSERT(it != pool.sizes.end());
+        const size_t n_block = it->second;
+        pool.sizes.erase(it);
+        if (n_block > pool.n_bytes_max) {
+            released.push_back(ptr);
+        } else {
+            // the oldest blocks go when there is no more room: their sizes can be out of use
+            while (pool.n_bytes + n_block > pool.n_bytes_max) {
+                released.push_back(pool.blocks.front().first);
+                pool.n_bytes -= pool.blocks.front().second;
+                pool.blocks.erase(pool.blocks.begin());
+            }
+            pool.blocks.emplace_back(ptr, n_block);
+            pool.n_bytes += n_block;
+        }
+    }
+    for (void * cur : released) {
+        ::operator delete(cur);
+    }
 }
 
 size_t common_prompt_checkpoint::size() const {

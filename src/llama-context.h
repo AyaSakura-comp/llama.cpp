@@ -202,6 +202,13 @@ struct llama_context {
                 size_t   n_token_capacity,
                 size_t * n_token_count_out);
 
+    size_t state_seq_set_data_file(
+            llama_seq_id   seq_id,
+              const char * filepath,
+                  size_t   offset,
+                  size_t   size,
+   llama_state_seq_flags   flags);
+
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
             const char * filepath,

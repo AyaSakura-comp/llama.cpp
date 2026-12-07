@@ -1028,6 +1028,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    int host_access = -1; // -1: not examined yet
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1250,6 +1251,59 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+// For an integrated GPU, the HIP runtime maps the device memory into the process at the device address.
+// Returns true if the process can read and write all of [ptr, ptr + size) through mappings of a GPU device node.
+static bool ggml_cuda_is_host_mapped(const void * ptr, size_t size) {
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (f == nullptr) {
+        return false;
+    }
+    uintptr_t cur = (uintptr_t) ptr;
+    const uintptr_t end = cur + size;
+    static char line[4096 + 256];
+    // the lines are in the sequence of the addresses
+    while (cur < end && fgets(line, sizeof(line), f) != nullptr) {
+        unsigned long lo = 0;
+        unsigned long hi = 0;
+        char perms[8] = { 0 };
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3 || hi <= cur) {
+            continue;
+        }
+        if (lo > cur || perms[0] != 'r' || perms[1] != 'w' || strstr(line, "/dev/dri/") == nullptr) {
+            break;
+        }
+        cur = hi;
+    }
+    fclose(f);
+    return cur >= end;
+}
+#endif
+
+static bool ggml_backend_cuda_buffer_host_access(ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    static std::mutex mutex;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (ctx->host_access < 0) {
+            static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_NO_HOST_ACCESS");
+            ctx->host_access = !disabled && ggml_cuda_is_host_mapped(ctx->dev_ptr, buffer->size) ? 1 : 0;
+        }
+        if (ctx->host_access == 0) {
+            return false;
+        }
+    }
+    // the host must not use the memory while the device works on it
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return true;
+#else
+    GGML_UNUSED(buffer);
+    return false;
+#endif
+}
+
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
@@ -1265,6 +1319,7 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .set_tensor_n    = */ ggml_backend_cuda_buffer_set_tensor_n,
     /* .get_tensor_n    = */ ggml_backend_cuda_buffer_get_tensor_n,
     /* .cpy_tensor_n    = */ ggml_backend_cuda_buffer_cpy_tensor_n,
+    /* .host_access     = */ ggml_backend_cuda_buffer_host_access,
 };
 
 // cuda buffer type

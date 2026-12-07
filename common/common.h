@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <cstddef>
 #include <list>
 #include <set>
 #include <sstream>
@@ -1332,6 +1333,12 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// memory for state data: a large block that is free stays for the next state of about the same size
+// new memory from the system comes one page at a time, and for a large state that takes longer than the copy of the state
+// LLAMA_STATE_POOL_MIB: the most memory that the free blocks hold (default 512, 0 = keep none)
+void * common_state_alloc(size_t n_bytes);
+void   common_state_free(void * ptr, size_t n_bytes);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1339,6 +1346,15 @@ struct common_no_init_allocator : std::allocator<T> {
 
     common_no_init_allocator() = default;
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
+
+    T * allocate(size_t n) {
+        static_assert(alignof(T) <= alignof(std::max_align_t), "the blocks have the default alignment");
+        return static_cast<T *>(common_state_alloc(n * sizeof(T)));
+    }
+
+    void deallocate(T * p, size_t n) {
+        common_state_free(p, n * sizeof(T));
+    }
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
 };

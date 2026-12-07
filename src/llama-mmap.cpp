@@ -678,6 +678,41 @@ void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whe
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 
+bool llama_file::has_read_at() const {
+#if defined(_POSIX_VERSION)
+    return !pimpl->has_direct_io();
+#else
+    return false;
+#endif
+}
+
+void llama_file::read_at(void * ptr, size_t len, size_t offset) const {
+#if defined(_POSIX_VERSION)
+    if (offset > pimpl->size || len > pimpl->size - offset) {
+        throw std::runtime_error("unexpectedly reached end of file");
+    }
+    const int fd = file_id();
+    for (size_t n_done = 0; n_done < len; ) {
+        const ssize_t n = pread(fd, (char *) ptr + n_done, len - n_done, offset + n_done);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            throw std::runtime_error(format("read error: %s", strerror(errno)));
+        }
+        if (n == 0) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        n_done += n;
+    }
+#else
+    (void) ptr;
+    (void) len;
+    (void) offset;
+    throw std::runtime_error("read_at is not available");
+#endif
+}
+
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }

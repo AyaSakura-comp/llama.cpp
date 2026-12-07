@@ -918,6 +918,16 @@ extern "C" {
     // When the callback returns true, the save stops and llama_state_seq_save_file() returns 0
     LLAMA_API void llama_state_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Write the file of llama_state_seq_save_file() from the data of llama_state_seq_get_data()
+    // It uses no context: a thread can write the file while the context does other work
+    // Returns the number of bytes written, 0 on failure
+    LLAMA_API size_t llama_state_seq_save_file_data(
+                      const char * filepath,
+                   const uint8_t * data,
+                          size_t   size,
+               const llama_token * tokens,
+                          size_t   n_token_count);
+
     // If tokens_out is NULL, only the token count is reported through n_token_count_out and no state is loaded
     LLAMA_API size_t llama_state_seq_load_file(
             struct llama_context * ctx,
@@ -956,6 +966,17 @@ extern "C" {
     LLAMA_API size_t llama_state_seq_set_data_ext(
             struct llama_context * ctx,
                    const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
+    // As llama_state_seq_set_data_ext(), but the data is a part of a file: `size` bytes at `offset`
+    // The tensor data goes from the file straight to the memory of the context when the host can access that memory
+    // Returns the number of bytes read, 0 on failure
+    LLAMA_API size_t llama_state_seq_set_data_file(
+            struct llama_context * ctx,
+                      const char * filepath,
+                          size_t   offset,
                           size_t   size,
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);

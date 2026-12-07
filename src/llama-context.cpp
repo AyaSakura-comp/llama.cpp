@@ -15,13 +15,18 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 //
 // llama_context
@@ -3307,6 +3312,112 @@ llm_graph_cb llama_context::graph_get_cb() const {
 // state save/load
 //
 
+// State data in memory that the host can access goes with plain copies, with no transfer by the backend.
+// This is host memory, and device memory that is mapped into the process (ggml_backend_buffer_host_access).
+// LLAMA_STATE_THREADS: the most threads for one large copy (default 8), 0 = all the tensor data goes through the backend.
+static int llama_io_n_threads() {
+    static const int n_threads = []() {
+        const char * env = getenv("LLAMA_STATE_THREADS");
+        return env ? std::max(0, atoi(env)) : 8;
+    }();
+    return n_threads;
+}
+
+// tells if the host can read and write the data of a tensor at tensor->data
+class llama_io_host_access {
+public:
+    bool get(const ggml_tensor * tensor) {
+        ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        if (llama_io_n_threads() <= 0 || buffer == nullptr || tensor->data == nullptr) {
+            return false;
+        }
+        // ask one time for each buffer: the backend completes its work on the buffer before it answers
+        auto it = buffers.find(buffer);
+        if (it == buffers.end()) {
+            it = buffers.emplace(buffer, ggml_backend_buffer_host_access(buffer)).first;
+        }
+        return it->second;
+    }
+
+private:
+    std::unordered_map<ggml_backend_buffer_t, bool> buffers;
+};
+
+// run work() on n_workers threads, the thread of the caller is one of them
+template <typename F>
+static void llama_io_run(size_t n_workers, F && work) {
+    std::vector<std::thread> workers;
+    for (size_t i = 1; i < n_workers; i++) {
+        try {
+            workers.emplace_back(work);
+        } catch (const std::system_error &) {
+            // no more threads: the threads that started do the work
+            break;
+        }
+    }
+    work();
+    for (auto & worker : workers) {
+        worker.join();
+    }
+}
+
+struct llama_io_copy_info {
+    void * dst;
+    const void * src;
+    size_t size;
+};
+
+// copy blocks of memory, on several threads when there is much to copy
+static void llama_io_copy(const std::vector<llama_io_copy_info> & infos) {
+    // pieces of a limited size, each thread takes the next one
+    const size_t n_piece_max = 4 * 1024 * 1024;
+    std::vector<llama_io_copy_info> pieces;
+    for (const auto & info : infos) {
+        for (size_t n_done = 0; n_done < info.size; n_done += n_piece_max) {
+            pieces.push_back({(uint8_t *) info.dst + n_done, (const uint8_t *) info.src + n_done, std::min(n_piece_max, info.size - n_done)});
+        }
+    }
+
+    std::atomic<size_t> i_next{0};
+    auto work = [&]() {
+        for (size_t i = i_next.fetch_add(1); i < pieces.size(); i = i_next.fetch_add(1)) {
+            memcpy(pieces[i].dst, pieces[i].src, pieces[i].size);
+        }
+    };
+    // more threads than this do not make the copy faster: the memory is the limit
+    llama_io_run(std::min({(size_t) std::max(1, llama_io_n_threads()), pieces.size() / 2, (size_t) 4}), work);
+}
+
+// LLAMA_STATE_VERIFY=1: a test of the host access. The backend reads each tensor range that went with a plain copy,
+// and the two results must be the same. It is slow.
+static bool llama_io_verify() {
+    static const bool verify = []() {
+        const char * env = getenv("LLAMA_STATE_VERIFY");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return verify;
+}
+
+// data: the bytes that the range of the tensor must hold
+static void llama_io_verify_tensor(const ggml_tensor * tensor, size_t offset, size_t size, const void * data, const char * what) {
+    static std::atomic<size_t> n_ranges{0};
+    static std::atomic<size_t> n_bytes{0};
+    static std::atomic<size_t> n_bad{0};
+
+    std::vector<uint8_t> data_backend(size);
+    ggml_backend_tensor_get(tensor, data_backend.data(), offset, size);
+    if (memcmp(data_backend.data(), data, size) != 0) {
+        n_bad++;
+        LLAMA_LOG_ERROR("%s: %s: %zu bytes at %zu of tensor '%s' are not the same through the backend\n", __func__, what, size, offset, tensor->name);
+    }
+    n_bytes += size;
+    // a line each time the count doubles: it shows that the test runs
+    const size_t n = ++n_ranges;
+    if ((n & (n - 1)) == 0) {
+        LLAMA_LOG_WARN("%s: %zu tensor ranges (%.1f MiB) compared with the backend, %zu not the same\n", __func__, n, n_bytes.load() / 1024.0 / 1024.0, n_bad.load());
+    }
+}
+
 class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
@@ -3352,15 +3463,36 @@ public:
         sizes.reserve(winfos.size());
         data_offsets.reserve(winfos.size());
 
+        // the tensors in memory that the host can read are copied from there, the backend gets the other tensors
+        llama_io_host_access host_access;
+        std::vector<llama_io_copy_info> copies;
+
         for (const auto & winfo : winfos) {
+            if (winfo.size > 0 && host_access.get(winfo.tensor)) {
+                GGML_ASSERT(winfo.offset + winfo.size <= ggml_nbytes(winfo.tensor));
+                copies.push_back({base_ptr + winfo.data_offset, (const uint8_t *) winfo.tensor->data + winfo.offset, winfo.size});
+                continue;
+            }
             tensors.push_back(winfo.tensor);
             offsets.push_back(winfo.offset);
             sizes.push_back(winfo.size);
             data_offsets.push_back(winfo.data_offset);
         }
 
-        std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        if (!copies.empty()) {
+            llama_io_copy(copies);
+        }
+        if (!tensors.empty()) {
+            std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
+            ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        }
+        if (!copies.empty() && llama_io_verify()) {
+            for (const auto & winfo : winfos) {
+                if (winfo.size > 0 && host_access.get(winfo.tensor)) {
+                    llama_io_verify_tensor(winfo.tensor, winfo.offset, winfo.size, base_ptr + winfo.data_offset, "state to a buffer");
+                }
+            }
+        }
     }
 
     void write(const void * src, size_t size) override {
@@ -3423,14 +3555,35 @@ public:
         sizes.reserve(rinfos.size());
         data_offsets.reserve(rinfos.size());
 
+        // the tensors in memory that the host can write are copied there, the backend sets the other tensors
+        llama_io_host_access host_access;
+        std::vector<llama_io_copy_info> copies;
+
         for (const auto & rinfo : rinfos) {
+            if (rinfo.size > 0 && host_access.get(rinfo.tensor)) {
+                GGML_ASSERT(rinfo.offset + rinfo.size <= ggml_nbytes(rinfo.tensor));
+                copies.push_back({(uint8_t *) rinfo.tensor->data + rinfo.offset, base_ptr + rinfo.data_offset, rinfo.size});
+                continue;
+            }
             tensors.push_back(rinfo.tensor);
             offsets.push_back(rinfo.offset);
             sizes.push_back(rinfo.size);
             data_offsets.push_back(rinfo.data_offset);
         }
 
-        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        if (!copies.empty()) {
+            llama_io_copy(copies);
+        }
+        if (!tensors.empty()) {
+            ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        }
+        if (!copies.empty() && llama_io_verify()) {
+            for (const auto & rinfo : rinfos) {
+                if (rinfo.size > 0 && host_access.get(rinfo.tensor)) {
+                    llama_io_verify_tensor(rinfo.tensor, rinfo.offset, rinfo.size, base_ptr + rinfo.data_offset, "state from a buffer");
+                }
+            }
+        }
     }
 
     void read(void * dst, size_t size) override {
@@ -3495,7 +3648,20 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        // data in memory that the host can read goes from there to the file, with no copy between
+        const uint8_t * data = nullptr;
+        if (size > 0 && host_access.get(tensor)) {
+            GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+            data = (const uint8_t *) tensor->data + offset;
+            if (llama_io_verify()) {
+                llama_io_verify_tensor(tensor, offset, size, data, "state to a file");
+            }
+        }
         if (abort_callback == nullptr) {
+            if (data != nullptr) {
+                write(data, size);
+                return;
+            }
             temp_buffer.resize(size);
             ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
             write(temp_buffer.data(), temp_buffer.size());
@@ -3508,9 +3674,13 @@ public:
                 throw llama_state_abort();
             }
             const size_t n_piece = std::min(n_piece_max, size - n_done);
-            temp_buffer.resize(n_piece);
-            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + n_done, n_piece);
-            write(temp_buffer.data(), n_piece);
+            if (data != nullptr) {
+                write(data + n_done, n_piece);
+            } else {
+                temp_buffer.resize(n_piece);
+                ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + n_done, n_piece);
+                write(temp_buffer.data(), n_piece);
+            }
             n_done += n_piece;
         }
     }
@@ -3525,21 +3695,125 @@ private:
     void * abort_callback_data;
     size_t size_written = 0;
     std::vector<uint8_t> temp_buffer;
+    llama_io_host_access host_access;
 };
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    // pos_end: the reads stop at this position of the file
+    llama_io_read_file(llama_file * f, size_t pos_end = SIZE_MAX) : file(f) {
+        // 0: read through the file position, and through a buffer for the tensor data
+        n_threads = file->has_read_at() ? llama_io_n_threads() : 0;
+        if (n_threads > 0) {
+            pos = file->tell();
+            end = std::min(pos_end, file->size());
+            buf.resize(64 * 1024);
+        }
+    }
+
+    ~llama_io_read_file() {
+        try {
+            sync_pos();
+        } catch (...) {
+            // the file is of no more use
+        }
+    }
 
     void read(void * dst, size_t size) override {
-        file->read_raw(dst, size);
+        if (n_threads <= 0) {
+            file->read_raw(dst, size);
+            size_read += size;
+            return;
+        }
+        // the cell data is many reads of some bytes: a read from the file for each of them takes too long
+        if (pos > end || size > end - pos) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        if (size > buf.size()) {
+            file->read_at(dst, size, pos);
+        } else {
+            if (pos < buf_pos || pos + size > buf_pos + buf_len) {
+                buf_pos = pos;
+                buf_len = std::min(buf.size(), file->size() - pos);
+                file->read_at(buf.data(), buf_len, buf_pos);
+            }
+            memcpy(dst, buf.data() + (pos - buf_pos), size);
+        }
+        pos += size;
         size_read += size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (size > 0 && n_threads > 0 && host_access.get(tensor)) {
+            // the host can write the tensor memory: apply() reads the file straight into it, with no copy between
+            GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+            if (pos > end || size > end - pos) {
+                throw std::runtime_error("unexpectedly reached end of file");
+            }
+            rinfos.push_back({(uint8_t *) tensor->data + offset, pos, size});
+            if (llama_io_verify()) {
+                vinfos.push_back({tensor, offset, pos, size});
+            }
+            pos += size;
+            size_read += size;
+            return;
+        }
         temp_buffer.resize(size);
         read(temp_buffer.data(), size);
         ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+    }
+
+    // read the tensor data that read_tensor() left in the file, on several threads
+    // call it before the tensors are used, it throws when a read fails
+    void apply() {
+        sync_pos();
+
+        // pieces of a limited size, each thread takes the next one
+        const size_t n_piece_max = 4 * 1024 * 1024;
+        std::vector<read_info> pieces;
+        for (const auto & rinfo : rinfos) {
+            for (size_t n_done = 0; n_done < rinfo.size; n_done += n_piece_max) {
+                pieces.push_back({rinfo.dst + n_done, rinfo.pos + n_done, std::min(n_piece_max, rinfo.size - n_done)});
+            }
+        }
+        rinfos.clear();
+        if (pieces.empty()) {
+            return;
+        }
+        LLAMA_LOG_DEBUG("%s: read %zu pieces of tensor data straight into the tensor memory, %d threads\n", __func__, pieces.size(), n_threads);
+
+        std::atomic<size_t> i_next{0};
+        std::atomic<bool> failed{false};
+        std::mutex mutex_err;
+        std::string err;
+        auto work = [&]() {
+            for (size_t i = i_next.fetch_add(1); i < pieces.size() && !failed.load(); i = i_next.fetch_add(1)) {
+                try {
+                    file->read_at(pieces[i].dst, pieces[i].size, pieces[i].pos);
+                } catch (const std::exception & e) {
+                    std::lock_guard<std::mutex> lock(mutex_err);
+                    if (!failed.exchange(true)) {
+                        err = e.what();
+                    }
+                }
+            }
+        };
+
+        llama_io_run(std::min((size_t) n_threads, pieces.size()), work);
+        if (failed.load()) {
+            throw std::runtime_error(err);
+        }
+        for (const auto & vinfo : vinfos) {
+            temp_buffer.resize(vinfo.size);
+            file->read_at(temp_buffer.data(), vinfo.size, vinfo.pos);
+            llama_io_verify_tensor(vinfo.tensor, vinfo.offset, vinfo.size, temp_buffer.data(), "state from a file");
+        }
+        vinfos.clear();
+    }
+
+    void discard() override {
+        rinfos.clear();
+        vinfos.clear();
     }
 
     size_t n_bytes() override {
@@ -3547,9 +3821,45 @@ public:
     }
 
 private:
+    // the reads do not move the position of the file: put it where the reads are
+    void sync_pos() {
+        if (n_threads > 0) {
+            file->seek(pos, SEEK_SET);
+        }
+    }
+
     llama_file * file;
     size_t size_read = 0;
     std::vector<uint8_t> temp_buffer;
+
+    // > 0: the reads are at positions that the reader keeps, and the tensor data can go straight to the tensor memory
+    int n_threads = 0;
+    size_t pos = 0;
+    size_t end = 0;
+
+    // the part of the file at buf_pos, for the small reads
+    std::vector<uint8_t> buf;
+    size_t buf_pos = 0;
+    size_t buf_len = 0;
+
+    llama_io_host_access host_access;
+
+    // tensor data that is still in the file
+    struct read_info {
+        uint8_t * dst;
+        size_t pos;
+        size_t size;
+    };
+    std::vector<read_info> rinfos;
+
+    // the same ranges with their tensors, for LLAMA_STATE_VERIFY
+    struct verify_info {
+        const ggml_tensor * tensor;
+        size_t offset;
+        size_t pos;
+        size_t size;
+    };
+    std::vector<verify_info> vinfos;
 };
 
 class llama_io_write_device : public llama_io_write_i {
@@ -4012,6 +4322,17 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
             LLAMA_LOG_ERROR("%s: did not read all of the session file data! size %zu, got %zu\n", __func__, n_state_size_cur, n_read);
             return false;
         }
+
+        try {
+            io.apply();
+        } catch (const std::exception & err) {
+            // the cells are in the memory, but their data is not
+            LLAMA_LOG_ERROR("%s: failed to read the tensor data of the session file: %s\n", __func__, err.what());
+            if (memory) {
+                memory->clear(true);
+            }
+            return false;
+        }
     }
 
     return true;
@@ -4082,10 +4403,61 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             return 0;
         }
         GGML_ASSERT(nread <= state_size);
+
+        try {
+            io.apply();
+        } catch (const std::exception & err) {
+            // the cells of the sequence are in the memory, but their data is not
+            LLAMA_LOG_ERROR("%s: failed to read the tensor data of the sequence state: %s\n", __func__, err.what());
+            if (memory) {
+                memory->seq_rm(seq_id, -1, -1);
+            }
+            return 0;
+        }
         GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
     }
 
     return file.tell();
+}
+
+size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char * filepath, size_t offset, size_t size, llama_state_seq_flags flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        LLAMA_LOG_ERROR("%s: a state in the device memory is not in a file\n", __func__);
+        return 0;
+    }
+
+    llama_file file(filepath, "rb");
+    if (offset > file.size() || size > file.size() - offset) {
+        LLAMA_LOG_ERROR("%s: the part is not in the file\n", __func__);
+        return 0;
+    }
+    file.seek(offset, SEEK_SET);
+
+    llama_io_read_file io(&file, offset + size);
+
+    uint32_t magic_read;
+    io.read(&magic_read, sizeof(magic_read));
+    if (io_magic != magic_read) {
+        throw std::runtime_error("wrong sequence state magic");
+    }
+
+    llama_seq_id seq_id_read;
+    io.read(&seq_id_read, sizeof(seq_id_read));
+
+    const size_t nread = state_seq_read_data(io, seq_id, flags);
+
+    try {
+        io.apply();
+    } catch (const std::exception & err) {
+        // the cells of the sequence are in the memory, but their data is not
+        LLAMA_LOG_ERROR("%s: failed to read the tensor data of the sequence state: %s\n", __func__, err.what());
+        if (memory) {
+            memory->seq_rm(seq_id, -1, -1);
+        }
+        return 0;
+    }
+
+    return nread;
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
@@ -5125,6 +5497,36 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
     }
 }
 
+size_t llama_state_seq_save_file_data(const char * filepath, const uint8_t * data, size_t size, const llama_token * tokens, size_t n_token_count) {
+    // the data starts with a magic number and a sequence id, the file has its own start
+    const size_t n_skip = sizeof(io_magic) + sizeof(llama_seq_id);
+    uint32_t magic = 0;
+    if (size >= n_skip) {
+        memcpy(&magic, data, sizeof(magic));
+    }
+    if (magic != io_magic) {
+        LLAMA_LOG_ERROR("%s: the data is not a sequence state\n", __func__);
+        return 0;
+    }
+
+    try {
+        llama_file file(filepath, "wb");
+
+        file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+        file.write_u32(LLAMA_STATE_SEQ_VERSION);
+
+        file.write_u32((uint32_t) n_token_count);
+        file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+
+        file.write_raw(data + n_skip, size - n_skip);
+
+        return file.tell();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
 size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     ctx->synchronize();
 
@@ -5132,6 +5534,17 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
         return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_set_data_file(llama_context * ctx, const char * filepath, size_t offset, size_t size, llama_seq_id dest_seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_set_data_file(dest_seq_id, filepath, offset, size, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading sequence state from a file: %s\n", __func__, err.what());
         return 0;
     }
 }

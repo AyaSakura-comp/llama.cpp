@@ -77,6 +77,9 @@ extern "C" {
         void         (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+        // (optional) returns true if the host can read and write the buffer memory at the tensor data addresses, as with a host buffer
+        // the backend completes the work that it has in progress on the buffer before it returns
+        bool         (*host_access)  (ggml_backend_buffer_t buffer);
     };
 
     struct ggml_backend_buffer {

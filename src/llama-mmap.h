@@ -31,6 +31,10 @@ struct llama_file {
 
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
+    // read at a position of the file: the read position of the file does not change, threads can call it at the same time
+    // has_read_at() tells if the file can do this
+    bool has_read_at() const;
+    void read_at(void * ptr, size_t len, size_t offset) const;
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 

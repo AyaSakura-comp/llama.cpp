@@ -184,6 +184,7 @@ static const ggml_backend_buffer_i ggml_backend_hrx_buffer_interface = {
     /* .set_tensor_n  = */ nullptr,
     /* .get_tensor_n  = */ nullptr,
     /* .cpy_tensor_n  = */ nullptr,
+    /* .host_access   = */ nullptr,
 };
 
 static const char * ggml_backend_hrx_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
