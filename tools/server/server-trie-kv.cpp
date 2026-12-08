@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,11 @@ namespace fs = std::filesystem;
 static int32_t lcp_tokens(const llama_token * a, size_t na, const llama_token * b, size_t nb) {
     const size_t n = std::min(na, nb);
     size_t i = 0;
+    // whole blocks first: memcmp compares many tokens at a time
+    const size_t blk = 128;
+    while (i + blk <= n && std::memcmp(a + i, b + i, blk * sizeof(llama_token)) == 0) {
+        i += blk;
+    }
     while (i < n && a[i] == b[i]) {
         ++i;
     }
@@ -52,7 +58,8 @@ server_kv_radix_trie::server_kv_radix_trie()
 void server_kv_radix_trie::insert(
         const std::vector<llama_token> & ids,
         const std::vector<int32_t> &     points,
-        const std::string &              ref) {
+        const std::string &              ref,
+        int32_t                          end) {
     node * cur = root.get();
     size_t i   = 0;
     std::vector<node *> path = { cur };
@@ -75,7 +82,8 @@ void server_kv_radix_trie::insert(
         if ((size_t) k < kid->edge.size()) {
             // Split edge at k into a new inner node `mid`
             auto mid = std::make_unique<node>();
-            mid->depth = (int32_t) i;
+            mid->depth   = (int32_t) i;
+            mid->max_end = kid->max_end;
             mid->edge.assign(kid->edge.begin(), kid->edge.begin() + k);
 
             const int32_t split_pos = (int32_t) i + k;
@@ -119,6 +127,70 @@ void server_kv_radix_trie::insert(
         }
         holder->points.emplace_back(ref, p);
     }
+
+    // the tokens of the file stop at the last node of the path
+    for (node * n : path) {
+        n->max_end = std::max(n->max_end, end);
+    }
+    path.back()->stops.emplace_back(ref, end);
+}
+
+void server_kv_radix_trie::remove(const std::vector<llama_token> & ids, const std::string & ref) {
+    // the nodes that insert() went through with these tokens
+    std::vector<node *> path = { root.get() };
+    size_t i = 0;
+    while (i < ids.size()) {
+        node * cur = path.back();
+        auto it = cur->kids.find(ids[i]);
+        if (it == cur->kids.end()) {
+            break;
+        }
+        node * kid = it->second.get();
+        const int32_t k = lcp_tokens(kid->edge.data(), kid->edge.size(), ids.data() + i, ids.size() - i);
+        if ((size_t) k < kid->edge.size()) {
+            break;
+        }
+        path.push_back(kid);
+        i += (size_t) k;
+    }
+
+    auto drop = [&](std::vector<std::pair<std::string, int32_t>> & v) {
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [&](const std::pair<std::string, int32_t> & pt) { return pt.first == ref; }),
+                v.end());
+    };
+    for (node * n : path) {
+        drop(n->points);
+        drop(n->stops);
+    }
+
+    // From the deepest node up: a node with no file left goes, and a node with one kid where no file stops joins
+    // that kid. The tree is then the same as one built from the files that are left.
+    for (size_t d = path.size(); d-- > 0;) {
+        node * n = path[d];
+        if (d > 0 && n->stops.empty() && n->kids.size() <= 1) {
+            node * parent = path[d - 1];
+            const llama_token head = n->edge[0];
+            if (n->kids.empty()) {
+                parent->kids.erase(head);
+                continue;
+            }
+            std::unique_ptr<node> kid = std::move(n->kids.begin()->second);
+            kid->edge.insert(kid->edge.begin(), n->edge.begin(), n->edge.end());
+            kid->depth = n->depth;
+            kid->points.insert(kid->points.end(), n->points.begin(), n->points.end());
+            parent->kids[head] = std::move(kid); // frees n
+            continue;
+        }
+        int32_t max_end = 0;
+        for (const auto & st : n->stops) {
+            max_end = std::max(max_end, st.second);
+        }
+        for (const auto & kv : n->kids) {
+            max_end = std::max(max_end, kv.second->max_end);
+        }
+        n->max_end = max_end;
+    }
 }
 
 std::tuple<std::string, int32_t, int32_t> server_kv_radix_trie::match(
@@ -127,18 +199,26 @@ std::tuple<std::string, int32_t, int32_t> server_kv_radix_trie::match(
     const node * cur = root.get();
     int32_t i        = 0;
     std::string best_ref;
-    int32_t best_pos = 0;
+    int32_t best_pos  = 0;
+    bool best_is_node = false;
 
     auto is_better = [&](const std::pair<std::string, int32_t> & pt, int32_t lim) {
-        if (pt.second > lim || pt.second >= max_pos || pt.second <= 0) {
+        if (pt.second > lim || pt.second >= max_pos || pt.second <= 0 || pt.second < best_pos) {
             return false;
         }
-        if (pt.second != best_pos) {
-            return pt.second > best_pos;
+        const bool pt_is_node = pt.first.find("_node_") != std::string::npos;
+        if (pt.second == best_pos) {
+            // the same position: a node wins, then the smaller name
+            if (pt_is_node != best_is_node) {
+                if (!pt_is_node) {
+                    return false;
+                }
+            } else if (!(pt.first < best_ref)) {
+                return false;
+            }
         }
-        const bool pt_is_node   = pt.first.find("_node_") != std::string::npos;
-        const bool best_is_node = best_ref.find("_node_") != std::string::npos;
-        return pt_is_node && !best_is_node;
+        best_is_node = pt_is_node;
+        return true;
     };
 
     while (true) {
@@ -168,6 +248,49 @@ std::tuple<std::string, int32_t, int32_t> server_kv_radix_trie::match(
             return { best_ref, best_pos, i + k };
         }
         cur = kid;
+        i += k;
+    }
+}
+
+void server_kv_radix_trie::diverge(
+        const std::vector<llama_token> &           ids,
+        std::vector<std::pair<int32_t, int32_t>> & out) const {
+    const node * cur = root.get();
+    int32_t i        = 0;
+    while (true) {
+        const node * next = nullptr;
+        int32_t k = 0;
+        if ((size_t) i < ids.size()) {
+            auto it = cur->kids.find(ids[i]);
+            if (it != cur->kids.end()) {
+                next = it->second.get();
+                k    = lcp_tokens(next->edge.data(), next->edge.size(), ids.data() + i, ids.size() - i);
+            }
+        }
+        // the files that stop here and the ones on the other branches share i tokens with ids
+        bool    any = false;
+        int32_t end = 0;
+        for (const auto & st : cur->stops) {
+            end = any ? std::max(end, st.second) : st.second;
+            any = true;
+        }
+        for (const auto & kv : cur->kids) {
+            if (kv.second.get() != next) {
+                end = any ? std::max(end, kv.second->max_end) : kv.second->max_end;
+                any = true;
+            }
+        }
+        if (any) {
+            out.emplace_back(i, end);
+        }
+        if (next == nullptr) {
+            return;
+        }
+        if ((size_t) k < next->edge.size()) {
+            out.emplace_back(i + k, next->max_end);
+            return;
+        }
+        cur = next;
         i += k;
     }
 }
@@ -246,6 +369,9 @@ server_trie_kv::server_trie_kv(
 }
 
 server_trie_kv::~server_trie_kv() {
+    if (state_dirty) {
+        save_state();
+    }
     if (reaper) {
         {
             std::lock_guard<std::mutex> lock(reaper->mutex);
@@ -421,7 +547,9 @@ void server_trie_kv::load_state() {
     }
 }
 
-void server_trie_kv::save_state() const {
+void server_trie_kv::save_state() {
+    state_dirty = false;
+    t_state_us  = ggml_time_us();
     json j = json::object();
     for (const auto & kv : used) {
         if (files.find(kv.first) != files.end()) {
@@ -448,8 +576,9 @@ void server_trie_kv::touch(const std::string & name) {
     if (name.empty()) {
         return;
     }
-    used[name] = now_unix_sec();
-    save_state();
+    // the state file gets the time later: a write of it also moves the time stamp of the folder
+    used[name]  = now_unix_sec();
+    state_dirty = true;
 }
 
 void server_trie_kv::log_decision(const json & rec) const {
@@ -462,23 +591,71 @@ void server_trie_kv::log_decision(const json & rec) const {
     }
 }
 
+int64_t server_trie_kv::folder_mtime() const {
+    std::error_code ec;
+    const auto t = fs::last_write_time(folder, ec);
+    return ec ? -1 : (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+
+void server_trie_kv::sync() {
+    // a new, removed or renamed file moves the time stamp of the folder
+    if (folder_mtime() != dir_mtime) {
+        refresh();
+    }
+}
+
+void server_trie_kv::index_add(const std::string & name, file_entry && fe) {
+    index_remove(name); // the tokens of an older version of the file leave the trees
+    fe.end = file_end(fe.ids, fe.points, fe.is_node);
+    const file_entry & e = files.emplace(name, std::move(fe)).first->second;
+    if (bad.find(name) == bad.end()) {
+        trie.insert(e.ids, e.points, name, e.end);
+        if (e.is_node) {
+            node_trie.insert(e.ids, e.points, name, e.end);
+        }
+    }
+}
+
+void server_trie_kv::index_remove(const std::string & name) {
+    const auto it = files.find(name);
+    if (it == files.end()) {
+        return;
+    }
+    if (bad.find(name) == bad.end()) {
+        trie.remove(it->second.ids, name);
+        if (it->second.is_node) {
+            node_trie.remove(it->second.ids, name);
+        }
+    }
+    files.erase(it);
+}
+
 void server_trie_kv::refresh() {
+    // the time stamp from before the read: a change during the read shows at the next sync()
+    const int64_t mtime_dir = folder_mtime();
     std::error_code ec;
     if (!fs::exists(folder, ec)) {
         return;
     }
+    fs::directory_iterator dir_it(folder, ec);
+    if (ec) {
+        return;
+    }
 
     std::unordered_set<std::string> seen;
+    std::vector<other_file>         others_now;
     const std::string node_prefix = prefix + "node_";
 
-    for (const auto & dir_ent : fs::directory_iterator(folder, ec)) {
+    for (const auto & dir_ent : dir_it) {
         if (ec || !dir_ent.is_regular_file(ec)) {
             continue;
         }
         const std::string name = dir_ent.path().filename().string();
-        if (name.size() <= prefix.size() + 4 ||
-            name.compare(0, prefix.size(), prefix) != 0 ||
-            name.compare(name.size() - 4, 4, ".bin") != 0) {
+        if (name.size() <= 10 || name.compare(0, 6, "ltrie_") != 0 || name.compare(name.size() - 4, 4, ".bin") != 0) {
+            continue;
+        }
+        const bool own = name.compare(0, prefix.size(), prefix) == 0;
+        if (own && name.size() <= prefix.size() + 4) {
             continue;
         }
         const uint64_t fsize = dir_ent.file_size(ec);
@@ -490,6 +667,11 @@ void server_trie_kv::refresh() {
             continue;
         }
         const int64_t mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ftime.time_since_epoch()).count();
+        if (!own) {
+            // a snapshot of another model version: the quota counts it and drops it first
+            others_now.push_back({ mtime_ns, name, fsize });
+            continue;
+        }
         seen.insert(name);
 
         auto it = files.find(name);
@@ -509,25 +691,43 @@ void server_trie_kv::refresh() {
         fe.size    = fsize;
         fe.mtime   = mtime_ns;
         fe.is_node = (name.compare(0, node_prefix.size(), node_prefix) == 0);
-        files[name] = std::move(fe);
+        index_add(name, std::move(fe));
 
         if (used.find(name) == used.end()) {
-            used[name] = now_unix_sec();
+            used[name]  = now_unix_sec();
+            state_dirty = true;
         }
     }
 
     for (auto it = files.begin(); it != files.end(); ) {
         if (seen.find(it->first) == seen.end()) {
-            it = files.erase(it);
+            const std::string gone = it->first;
+            ++it;
+            index_remove(gone);
         } else {
             ++it;
         }
     }
+
+    std::sort(others_now.begin(), others_now.end(), [](const other_file & a, const other_file & b) {
+        return a.mtime != b.mtime ? a.mtime < b.mtime : a.name < b.name;
+    });
+    others    = std::move(others_now);
+    dir_mtime = mtime_dir;
+    t_scan_us = ggml_time_us();
 }
 
 void server_trie_kv::mark_bad(const std::string & filename) {
-    if (!filename.empty()) {
-        bad.insert(filename);
+    if (filename.empty() || !bad.insert(filename).second) {
+        return;
+    }
+    // the trees hold only the files that the planner can offer
+    const auto it = files.find(filename);
+    if (it != files.end()) {
+        trie.remove(it->second.ids, filename);
+        if (it->second.is_node) {
+            node_trie.remove(it->second.ids, filename);
+        }
     }
 }
 
@@ -597,41 +797,62 @@ int32_t server_trie_kv::file_end(const std::vector<llama_token> & ids, const std
 int32_t server_trie_kv::branch_point(
         const std::vector<llama_token> & ids,
         const std::vector<std::pair<const std::vector<llama_token> *, int32_t>> & paths) const {
-    bool has_turn_tok = false;
-    if (turn_token >= 0) {
-        for (llama_token t : ids) {
-            if (t == turn_token) {
-                has_turn_tok = true;
-                break;
-            }
-        }
-    }
-
-    int32_t cut = -1;
+    std::vector<std::pair<int32_t, int32_t>> shared;
+    shared.reserve(paths.size());
     for (const auto & item : paths) {
         const auto & other = *item.first;
-        const int32_t end  = item.second;
-        const int32_t c    = lcp_tokens(other.data(), other.size(), ids.data(), ids.size());
-        if (has_turn_tok) {
-            const int32_t lim = std::min<int32_t>(c, (int32_t) ids.size() - 1);
-            int32_t last_t = -1;
-            for (int32_t i = lim; i >= 0; --i) {
-                if (ids[i] == turn_token) {
-                    last_t = i;
-                    break;
-                }
-            }
-            if (last_t > 8 && last_t < end) {
-                cut = std::max(cut, last_t);
-            }
-        } else {
-            // Raw /completion prompt without chat turn markers: align shared prefix to 256-token boundary
+        shared.emplace_back(lcp_tokens(other.data(), other.size(), ids.data(), ids.size()), item.second);
+    }
+    return branch_cut(ids, shared);
+}
+
+int32_t server_trie_kv::branch_cut(
+        const std::vector<llama_token> &           ids,
+        std::vector<std::pair<int32_t, int32_t>> & shared) const {
+    const bool has_turn_tok = turn_token >= 0 && std::find(ids.begin(), ids.end(), turn_token) != ids.end();
+
+    int32_t cut = -1;
+    if (!has_turn_tok) {
+        // Raw /completion prompt without chat turn markers: align shared prefix to 256-token boundary
+        for (const auto & item : shared) {
+            const int32_t c   = item.first;
+            const int32_t end = item.second;
             if (c >= root_min && c < end && c < (int32_t) ids.size()) {
                 const int32_t aligned = (c >= 512) ? ((c / 256) * 256) : c;
                 if (aligned >= root_min) {
                     cut = std::max(cut, aligned);
                 }
             }
+        }
+        return cut;
+    }
+
+    // The cut of a pair is the last turn token at or before its shared part, when the other path goes on after it.
+    // Longest shared part first: the turn token can only move back, so one walk back over ids serves all pairs
+    // and the first pair with a cut has the largest one.
+    std::sort(shared.begin(), shared.end(), [](const std::pair<int32_t, int32_t> & a, const std::pair<int32_t, int32_t> & b) {
+        return a.first > b.first;
+    });
+    int32_t from   = -1; // the last search went back from here
+    int32_t last_t = -1; // and found this turn token (-1: none)
+    for (const auto & item : shared) {
+        const int32_t lim = std::min<int32_t>(item.first, (int32_t) ids.size() - 1);
+        if (from < 0 || lim > from || lim < last_t) {
+            from   = lim;
+            last_t = -1;
+            for (int32_t i = lim; i >= 0; --i) {
+                if (ids[i] == turn_token) {
+                    last_t = i;
+                    break;
+                }
+            }
+        }
+        if (last_t <= 8) {
+            break;
+        }
+        if (last_t < item.second) {
+            cut = last_t;
+            break;
         }
     }
     return cut;
@@ -829,39 +1050,9 @@ std::vector<std::string> server_trie_kv::enforce_quota(
     if (max_bytes == 0) {
         return dropped;
     }
+    sync();
 
-    // 1. Collect other `ltrie_<other_ns>_*.bin` files (never touch Strata's `trie_*` files)
-    struct other_file {
-        int64_t     mtime = 0;
-        std::string name;
-        uint64_t    size = 0;
-    };
-    std::vector<other_file> others;
-    std::error_code ec;
-    if (fs::exists(folder, ec)) {
-        for (const auto & dir_ent : fs::directory_iterator(folder, ec)) {
-            if (ec || !dir_ent.is_regular_file(ec)) {
-                continue;
-            }
-            const std::string name = dir_ent.path().filename().string();
-            if (name.size() <= 10 || name.compare(0, 6, "ltrie_") != 0 ||
-                name.compare(0, prefix.size(), prefix) == 0 ||
-                name.compare(name.size() - 4, 4, ".bin") != 0) {
-                continue;
-            }
-            const uint64_t sz = dir_ent.file_size(ec);
-            if (ec) {
-                continue;
-            }
-            const int64_t mt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                dir_ent.last_write_time(ec).time_since_epoch()).count();
-            others.push_back({ mt, name, sz });
-        }
-    }
-    std::sort(others.begin(), others.end(), [](const other_file & a, const other_file & b) {
-        return a.mtime < b.mtime;
-    });
-
+    // 1. The other `ltrie_<other_ns>_*.bin` files go first, oldest first (never touch Strata's `trie_*` files)
     uint64_t total = 0;
     for (const auto & kv : files) {
         total += kv.second.size;
@@ -870,6 +1061,7 @@ std::vector<std::string> server_trie_kv::enforce_quota(
         total += o.size;
     }
 
+    size_t n_gone = 0;
     for (const auto & o : others) {
         if (total <= max_bytes) {
             break;
@@ -879,6 +1071,10 @@ std::vector<std::string> server_trie_kv::enforce_quota(
         }
         total = (total > o.size) ? (total - o.size) : 0;
         dropped.push_back(o.name);
+        ++n_gone;
+    }
+    if (!dry_run) {
+        others.erase(others.begin(), others.begin() + (std::ptrdiff_t) n_gone);
     }
 
     // within the quota no file of this model goes: skip the last-used scan, it compares every node with every file
@@ -930,7 +1126,7 @@ std::vector<std::string> server_trie_kv::enforce_quota(
         if (!dry_run) {
             remove_later(folder + name);
             used.erase(name);
-            files.erase(name);
+            index_remove(name);
         }
         total = (total > sz) ? (total - sz) : 0;
         dropped.push_back(name);
@@ -983,42 +1179,28 @@ server_trie_kv_plan server_trie_kv::plan(
     }
 
     const int64_t t0 = ggml_time_us();
-    refresh();
+    sync();
 
-    // 2. Build Radix Trie and match disk snapshots
-    server_kv_radix_trie trie;
-    server_kv_radix_trie node_trie;
-    std::unordered_map<std::string, int32_t> ends;
-    std::vector<std::pair<const std::vector<llama_token> *, int32_t>> paths;
-    paths.reserve(files.size() + recent.size() + holders.size());
-
-    for (const auto & kv : files) {
-        if (bad.find(kv.first) != bad.end()) {
-            continue;
-        }
-        trie.insert(kv.second.ids, kv.second.points, kv.first);
-        if (kv.second.is_node) {
-            node_trie.insert(kv.second.ids, kv.second.points, kv.first);
-        }
-        const int32_t fend = file_end(kv.second.ids, kv.second.points, kv.second.is_node);
-        ends[kv.first] = fend;
-        paths.emplace_back(&kv.second.ids, fend);
-    }
-    for (const auto & r : recent) {
-        paths.emplace_back(&r.first, r.second);
-    }
-    for (const auto & h : holders) {
-        if (!h.tokens.empty() && h.end_pos > 0) {
-            paths.emplace_back(&h.tokens, h.end_pos);
-        }
-    }
-
+    // 2. Match the snapshots: the trees of the index are in memory
     const int32_t match_lim = has_media ? ((int32_t) ids.size() + 1) : (int32_t) ids.size();
     auto [best_file, r_disk, common]   = trie.match(ids, match_lim);
     auto [best_node, r_node, n_common] = node_trie.match(ids, match_lim);
     (void) best_node;
     (void) n_common;
-    const int32_t cut = branch_point(ids, paths);
+
+    // the branch point: the tree gives the files in groups, the last prompts and the slots are compared one by one
+    std::vector<std::pair<int32_t, int32_t>> shared;
+    shared.reserve(recent.size() + holders.size() + 16);
+    trie.diverge(ids, shared);
+    for (const auto & r : recent) {
+        shared.emplace_back(lcp_tokens(r.first.data(), r.first.size(), ids.data(), ids.size()), r.second);
+    }
+    for (const auto & h : holders) {
+        if (!h.tokens.empty() && h.end_pos > 0) {
+            shared.emplace_back(lcp_tokens(h.tokens.data(), h.tokens.size(), ids.data(), ids.size()), h.end_pos);
+        }
+    }
+    const int32_t cut = branch_cut(ids, shared);
 
     // 3. Pick the slot
     //    a slot that already holds this conversation is used in place
@@ -1117,7 +1299,7 @@ server_trie_kv_plan server_trie_kv::plan(
         h_chosen.dirty = false;
         if (best_file != old_unkept) {
             remove_later(folder + old_unkept);
-            files.erase(old_unkept);
+            index_remove(old_unkept);
         }
     }
 
@@ -1152,11 +1334,13 @@ server_trie_kv_plan server_trie_kv::plan(
     // 5. Assign leaf owner filename (reuse existing leaf if continuing past its end_pos
     //    or strictly extending an incomplete prefill; media slots cannot own disk leaves)
     std::string owner;
+    const auto it_best   = best_file.empty() ? files.end() : files.find(best_file);
+    const bool best_leaf = it_best != files.end() && !it_best->second.is_node;
+    const int32_t best_end = best_leaf ? it_best->second.end : 0;
     if (has_media) {
         owner.clear();
-    } else if (out.node_cuts.empty() && !best_file.empty() && files.find(best_file) != files.end() &&
-               !files[best_file].is_node && r_disk >= ends[best_file] &&
-               (do_restore || out.r_live >= ends[best_file] || !is_held(best_file, chosen->id))) {
+    } else if (out.node_cuts.empty() && best_leaf && r_disk >= best_end &&
+               (do_restore || out.r_live >= best_end || !is_held(best_file, chosen->id))) {
         // the prompt has all of this leaf: it is the same conversation, also when it is read again from a shallower state
         owner = best_file;
     } else if (!do_restore && out.id_copy_slot < 0 && out.r_live > 0 &&
@@ -1237,7 +1421,7 @@ int32_t server_trie_kv::idle_save_slot(const std::vector<server_trie_kv_slot_sta
 
 void server_trie_kv::on_restored(int32_t id_slot, const std::string & filename) {
     ++stat_restores;
-    refresh();
+    sync();
     auto it = files.find(filename);
     if (id_slot >= 0 && id_slot < (int32_t) holders.size() && it != files.end()) {
         holders[id_slot].owner   = it->second.is_node ? "" : filename;
@@ -1288,7 +1472,7 @@ void server_trie_kv::on_task_finished(
         }
     }
 
-    refresh();
+    sync();
     if (!has_media && !owner_file.empty()) {
         touch(owner_file);
     }
@@ -1303,6 +1487,21 @@ void server_trie_kv::on_task_finished(
         }
     }
     const auto dropped = enforce_quota(keep_set);
+
+    // The answer is out. The state file is written here, at most once in rescan_us, and the folder is read again
+    // after a change of this function and when the last read is old: a file that changed in place does not move
+    // the time stamp of the folder.
+    {
+        const int64_t t_now = ggml_time_us();
+        bool changed = !dropped.empty();
+        if (state_dirty && t_now - t_state_us >= rescan_us) {
+            save_state();
+            changed = true;
+        }
+        if (changed || t_now - t_scan_us >= rescan_us) {
+            refresh();
+        }
+    }
 
     json rec = {
         { "t",              now_hms_str() },

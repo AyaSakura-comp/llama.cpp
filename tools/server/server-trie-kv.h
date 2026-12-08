@@ -24,6 +24,8 @@
 // Passive prefix-tree (Radix Trie) KV + Gated DeltaNet / recurrent state cache.
 //
 // - Index holds ONLY token IDs + resume points read from snapshot headers/footers (never touches K/V payload).
+// - The index and its trees stay in memory between requests. The folder is read again only when its time stamp
+//   moved (a file came, went or got a new name), and about once a minute after a request.
 // - Nodes exist only at exact saved checkpoints / end-of-file states (required for hybrid GDN recurrent layers).
 // - Golden base: first time a system turn (>= root_min tokens) is seen, an immutable node snapshot is saved
 //   in-flight during prefill at exact position `at`, so all subsequent chats of that client share it.
@@ -81,14 +83,24 @@ public:
         std::unordered_map<llama_token, std::unique_ptr<node>> kids;
         int32_t                                          depth = 0;
         std::vector<std::pair<std::string, int32_t>>     points; // (filename, resume_pos)
+        std::vector<std::pair<std::string, int32_t>>     stops;  // (filename, end) of the files whose tokens stop at this node
+        int32_t                                          max_end = 0; // largest end of the files at or below this node
     };
 
     server_kv_radix_trie();
 
-    void insert(const std::vector<llama_token> & ids, const std::vector<int32_t> & points, const std::string & ref);
+    // `end` is a number of the file for diverge(), the largest one of each group is reported
+    void insert(const std::vector<llama_token> & ids, const std::vector<int32_t> & points, const std::string & ref, int32_t end = 0);
+
+    // Takes a file out again. `ids` are the tokens that insert() got for it.
+    void remove(const std::vector<llama_token> & ids, const std::string & ref);
 
     // Returns (best_ref, best_pos, longest_common_prefix). Only considers resume points < max_pos.
+    // With the same position, a node file wins, then the smaller name: the order of the insert() calls does not matter.
     std::tuple<std::string, int32_t, int32_t> match(const std::vector<llama_token> & ids, int32_t max_pos) const;
+
+    // Appends the files in groups by the number of tokens that they share with ids: (shared tokens, largest end of the group)
+    void diverge(const std::vector<llama_token> & ids, std::vector<std::pair<int32_t, int32_t>> & out) const;
 
     const node * get_root() const { return root.get(); }
 
@@ -104,6 +116,7 @@ public:
         uint64_t                 size  = 0;
         int64_t                  mtime = 0;
         bool                     is_node = false;
+        int32_t                  end   = 0; // file_end() of the entry
     };
 
     struct holder_state {
@@ -134,8 +147,11 @@ public:
 
     std::string filepath_of(const std::string & filename) const { return folder + filename; }
 
-    // Refresh disk index (reads ONLY token headers & 8-byte TRKV footers, never K/V bytes)
+    // Read the folder and bring the index up to date (reads ONLY token headers & 8-byte TRKV footers, never K/V bytes)
     void refresh();
+
+    // Time between two reads of the folder that no change asked for (default 60 s, 0 = after every request)
+    void set_rescan_ms(int64_t ms) { rescan_us = ms * 1000; }
 
     // Mark a file as invalid/corrupt so it is not offered again
     void mark_bad(const std::string & filename);
@@ -209,6 +225,8 @@ public:
     int32_t branch_point(
         const std::vector<llama_token> & ids,
         const std::vector<std::pair<const std::vector<llama_token> *, int32_t>> & paths) const;
+    // The same for pairs of (tokens shared with ids, end of the other path). Sorts `shared`.
+    int32_t branch_cut(const std::vector<llama_token> & ids, std::vector<std::pair<int32_t, int32_t>> & shared) const;
     std::vector<server_trie_kv_node_cut> compute_node_cuts(
         const std::vector<llama_token> & ids,
         int32_t                          start,
@@ -244,8 +262,23 @@ private:
     llama_token turn_token = -1;
     llama_token tail_role  = -1;
 
+    // The index of the folder
     std::map<std::string, file_entry>    files;
+    server_kv_radix_trie                 trie;      // the files that are not bad
+    server_kv_radix_trie                 node_trie; // the nodes among them
+    struct other_file {
+        int64_t     mtime = 0;
+        std::string name;
+        uint64_t    size = 0;
+    };
+    std::vector<other_file>              others;    // snapshots of other model versions (ltrie_<other_ns>_*.bin), oldest first
+    int64_t                              dir_mtime = -2; // time stamp of the folder at the last read of it
+    int64_t                              t_scan_us = 0;
+    int64_t                              rescan_us = 60 * 1000 * 1000;
+
     std::unordered_map<std::string, double> used;
+    bool                                 state_dirty = false; // `used` has times that the state file does not have
+    int64_t                              t_state_us  = 0;
     std::unordered_set<std::string>      bad;
     std::unordered_set<std::string>      unkept;
     std::vector<holder_state>            holders;
@@ -271,7 +304,11 @@ private:
     void reap(const std::string & filepath);
     void touch(const std::string & name);
     void load_state();
-    void save_state() const;
+    void save_state();
+    int64_t folder_mtime() const;
+    void sync();
+    void index_add(const std::string & name, file_entry && fe);
+    void index_remove(const std::string & name);
     void log_decision(const json & rec) const;
     std::map<std::string, double> compute_last_used() const;
     std::string make_node_filename(const llama_token * data, size_t n) const;
