@@ -1674,23 +1674,22 @@ private:
                 }
                 if (trie_kv && slot.task) {
                     if (slot.trie_plan.applied) {
-                        const bool is_media = slot.trie_plan.has_media || slot.prompt.tokens.has_media();
-                        static const std::vector<llama_token> empty_tokens;
-                        // a conversation with media has no file; the planner still has to know that this slot
-                        // holds it and up to where, so its next turn stays here and others take the slot last
-                        int32_t media_end = 0;
+                        const bool is_media = slot.prompt.tokens.has_media();
+                        llama_tokens keys;
+                        json extra = {
+                            { "queue_ms",  (slot.trie_t_launched - slot.trie_t_created) / 1000.0 },
+                            { "n_batches", slot.trie_n_batches },
+                            { "n_ckpt",    slot.trie_n_ckpt },
+                            { "ckpt_ms",   slot.trie_ckpt_ms },
+                            { "gen",       slot.stats.n_gen },
+                        };
                         if (is_media) {
-                            std::vector<llama_token> ids;
-                            ids.reserve(slot.prompt.tokens.size());
-                            for (size_t i = 0; i < slot.prompt.tokens.size(); ++i) {
-                                ids.push_back(slot.prompt.tokens[i]); // LLAMA_TOKEN_NULL at the positions of media
-                            }
-                            media_end = trie_kv->boundary(ids, 0);
+                            extra["media"] = true;
                         }
                         trie_kv->on_task_finished(
                             slot.id,
-                            is_media ? std::string{} : slot.trie_plan.owner_file,
-                            is_media ? empty_tokens : slot.prompt.tokens.get_tokens(),
+                            slot.trie_plan.owner_file,
+                            trie_keys(slot.prompt.tokens, keys),
                             slot.trie_plan,
                             slot.trie_saved_cuts,
                             slot.stats.n_prompt_cached,
@@ -1698,15 +1697,7 @@ private:
                             slot.stats.t_prompt_ms(),
                             slot.trie_restore_ms,
                             slot.trie_evict_ms,
-                            is_media,
-                            {
-                                { "queue_ms",  (slot.trie_t_launched - slot.trie_t_created) / 1000.0 },
-                                { "n_batches", slot.trie_n_batches },
-                                { "n_ckpt",    slot.trie_n_ckpt },
-                                { "ckpt_ms",   slot.trie_ckpt_ms },
-                                { "gen",       slot.stats.n_gen },
-                            },
-                            media_end);
+                            extra);
                     } else if (!slot.task->is_stateless()) {
                         trie_kv->on_slot_reset_external(slot.id);
                     }
@@ -1831,7 +1822,8 @@ private:
                 params_base.trie_kv_root_min,
                 turn_tok,
                 tail_tok,
-                (int32_t) slots.size());
+                (int32_t) slots.size(),
+                server_trie_kv::compute_media_seed(params_base));
         } else {
             trie_kv.reset();
         }
@@ -2118,23 +2110,14 @@ private:
             return res;
         }
 
-        // clear slots one by one, the least recently used first; a conversation with media has no file
-        // to come back from, so its slot goes only when no other slot is left
+        // clear slots one by one, the least recently used first
         server_slot * victim = nullptr;
-        for (const bool with_media : { false, true }) {
-            for (auto & slot : slots) {
-                if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
-                    continue;
-                }
-                if (!with_media && trie_kv && trie_kv->holds_media(slot.id)) {
-                    continue;
-                }
-                if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
-                    victim = &slot;
-                }
+        for (auto & slot : slots) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                continue;
             }
-            if (victim != nullptr) {
-                break;
+            if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
+                victim = &slot;
             }
         }
 
@@ -2156,6 +2139,15 @@ private:
         }
 
         return res;
+    }
+
+    // the tokens of a prompt as the trie knows them, `buf` holds them when the prompt has media
+    const llama_tokens & trie_keys(const server_tokens & tokens, llama_tokens & buf) const {
+        if (!tokens.has_media()) {
+            return tokens.get_tokens();
+        }
+        buf = tokens.get_key_tokens(trie_kv->get_media_seed());
+        return buf;
     }
 
     // upper bound: cells shared by several slots are counted once per slot
@@ -3544,7 +3536,7 @@ private:
     bool save_slot_file_internal(const server_slot & slot, const std::string & filepath, bool is_leaf, size_t & n_bytes_out, double & ms_out, bool can_abort = false) const {
         n_bytes_out = 0;
         ms_out      = 0.0;
-        if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
+        if (slot.prompt.tokens.empty()) {
             return false;
         }
         // the thread can have an older state of the same conversation to write to this file
@@ -3839,7 +3831,7 @@ private:
     // Returns false when that is not possible, then the caller writes the file itself.
     bool save_slot_start(const server_slot & slot, const std::string & filename, double & ms_out) {
         ms_out = 0.0;
-        if (!save_thread || !trie_kv || slot.prompt.tokens.empty() || slot.prompt.tokens.has_media()) {
+        if (!save_thread || !trie_kv || slot.prompt.tokens.empty()) {
             return false;
         }
         const int64_t t_start = ggml_time_us();
@@ -3976,7 +3968,7 @@ private:
         while (slot.trie_next_cut_idx < slot.trie_plan.node_cuts.size() &&
                slot.prompt.n_tokens() >= slot.trie_plan.node_cuts[slot.trie_next_cut_idx].at) {
             const auto & cut = slot.trie_plan.node_cuts[slot.trie_next_cut_idx];
-            if (slot.prompt.n_tokens() == cut.at && !slot.prompt.tokens.has_media()) {
+            if (slot.prompt.n_tokens() == cut.at) {
                 llama_synchronize(ctx_tgt);
                 if (ctx_dft) {
                     llama_synchronize(ctx_dft);
@@ -4070,6 +4062,8 @@ private:
                     if (trie_kv) {
                         trie_evict_ms = save_jobs_sync(task.tokens);
                     }
+                    llama_tokens task_keys_buf;
+                    const llama_tokens * task_keys = use_trie ? &trie_keys(task.tokens, task_keys_buf) : nullptr;
                     if (use_trie) {
                         std::vector<server_trie_kv_slot_state> sstates;
                         sstates.reserve(slots.size());
@@ -4091,21 +4085,7 @@ private:
                             }
                             sstates.push_back(st);
                         }
-                        const bool task_has_media = task.tokens.has_media();
-                        if (!task_has_media) {
-                            tplan = trie_kv->plan(task.tokens.get_tokens(), task.params.trie_keep, task.id_slot, sstates, false);
-                        } else {
-                            std::vector<llama_token> text_prefix;
-                            text_prefix.reserve(task.tokens.size());
-                            for (size_t i = 0; i < task.tokens.size(); ++i) {
-                                const llama_token tok = task.tokens[i];
-                                if (tok == LLAMA_TOKEN_NULL) {
-                                    break;
-                                }
-                                text_prefix.push_back(tok);
-                            }
-                            tplan = trie_kv->plan(text_prefix, task.params.trie_keep, task.id_slot, sstates, true);
-                        }
+                        tplan = trie_kv->plan(*task_keys, task.params.trie_keep, task.id_slot, sstates);
                         plan.id_slot      = tplan.id_slot;
                         plan.update_cache = false;
                     } else {
@@ -4203,11 +4183,11 @@ private:
                         update_prompt_cache(*slot, task);
                     }
 
-                    const int32_t trie_task_end = (use_trie && tplan.applied && !tplan.has_media) ?
-                        trie_kv->boundary(task.tokens.get_tokens(), 0) : -1;
+                    const int32_t trie_task_end = (use_trie && tplan.applied) ?
+                        trie_kv->boundary(*task_keys, 0) : -1;
                     const int64_t trie_t_created = task.t_created;
-                    const int32_t trie_golden_pos = (use_trie && tplan.applied && !tplan.has_media) ?
-                        trie_kv->first_turn(task.tokens.get_tokens()) : -1;
+                    const int32_t trie_golden_pos = (use_trie && tplan.applied) ?
+                        trie_kv->first_turn(*task_keys) : -1;
 
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -5678,7 +5658,7 @@ private:
                     // the prompt ends with the generation prompt and the next request has all of it
                     // so the checkpoint after the last prompt token is where the next request resumes from, and it needs no batch of its own
                     slot.ckpt_prompt_end = do_checkpoint && ckpt_at_prompt_end && trie_kv && slot.trie_plan.applied &&
-                        !slot.trie_plan.has_media && !has_tail_ckpt && !slot.task->is_parent() && !slot.task->is_child();
+                        !input_tokens.has_media() && !has_tail_ckpt && !slot.task->is_parent() && !slot.task->is_child();
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill) {

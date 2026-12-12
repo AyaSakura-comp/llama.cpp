@@ -316,6 +316,23 @@ std::string server_trie_kv::compute_namespace(const common_params & params) {
     return hash_sha256_hex(key.data(), key.size()).substr(0, 12);
 }
 
+uint64_t server_trie_kv::compute_media_seed(const common_params & params) {
+    const std::string & path = params.mmproj.path;
+    if (path.empty()) {
+        return 0;
+    }
+    std::ostringstream oss;
+    oss << "ltrie-media-v1|" << path;
+    std::error_code ec;
+    if (fs::exists(path, ec)) {
+        const auto sz = fs::file_size(path, ec);
+        const auto wt = fs::last_write_time(path, ec).time_since_epoch().count();
+        oss << ":" << sz << ":" << wt;
+    }
+    const std::string key = oss.str();
+    return std::stoull(hash_sha256_hex(key.data(), key.size()).substr(0, 16), nullptr, 16);
+}
+
 server_trie_kv::server_trie_kv(
         const std::string & folder_in,
         const std::string & ns_in,
@@ -325,7 +342,8 @@ server_trie_kv::server_trie_kv(
         int32_t             root_min_in,
         llama_token         turn_token_in,
         llama_token         tail_role_in,
-        int32_t             n_slots)
+        int32_t             n_slots,
+        uint64_t            media_seed_in)
     : folder(folder_in),
       ns(ns_in),
       prefix("ltrie_" + ns_in + "_"),
@@ -335,6 +353,7 @@ server_trie_kv::server_trie_kv(
       root_min(std::max<int32_t>(1, root_min_in)),
       turn_token(turn_token_in),
       tail_role(tail_role_in),
+      media_seed(media_seed_in),
       holders(std::max<int32_t>(1, n_slots)) {
     if (!folder.empty() && folder.back() != '/' && folder.back() != '\\') {
         folder.push_back('/');
@@ -442,7 +461,8 @@ bool server_trie_kv::write_points_footer(const std::string & filepath, const std
 bool server_trie_kv::read_file_points(
         const std::string &        filepath,
         std::vector<llama_token> & ids_out,
-        std::vector<int32_t> &     points_out) {
+        std::vector<int32_t> &     points_out,
+        uint64_t                   media_seed) {
     ids_out.clear();
     points_out.clear();
 
@@ -479,17 +499,17 @@ bool server_trie_kv::read_file_points(
     }
 
     try {
-        server_tokens stoks = server_tokens::deserialize(packed, false);
-        if (stoks.has_media() || stoks.empty()) {
+        // the media chunks of the header load without an mmproj
+        const server_tokens stoks = server_tokens::deserialize(packed, true);
+        if (stoks.empty()) {
             return false;
         }
-        const llama_tokens & raw = stoks.get_tokens();
-        for (llama_token t : raw) {
+        ids_out = stoks.get_key_tokens(media_seed);
+        for (llama_token t : ids_out) {
             if (t == LLAMA_TOKEN_NULL) {
-                return false;
+                return false; // a media position without its chunk
             }
         }
-        ids_out = raw;
     } catch (...) {
         return false;
     }
@@ -681,7 +701,7 @@ void server_trie_kv::refresh() {
 
         std::vector<llama_token> ids;
         std::vector<int32_t>     pts;
-        if (!read_file_points(dir_ent.path().string(), ids, pts)) {
+        if (!read_file_points(dir_ent.path().string(), ids, pts, media_seed)) {
             continue;
         }
 
@@ -883,14 +903,11 @@ std::vector<server_trie_kv_node_cut> server_trie_kv::compute_node_cuts(
         const std::vector<llama_token> & ids,
         int32_t                          start,
         int32_t                          r_node,
-        int32_t                          branch,
-        bool                             has_media) const {
+        int32_t                          branch) const {
     std::vector<server_trie_kv_node_cut> out;
     int32_t have = std::max<int32_t>(r_node, 0);
 
-    // For multimodal tasks, `ids` is strictly the pure-text prefix before the first
-    // media chunk, so any cut at `at <= ids.size()` is still strictly before prompt end.
-    const int32_t max_at = has_media ? (int32_t) ids.size() : ((int32_t) ids.size() - 2);
+    const int32_t max_at = (int32_t) ids.size() - 2;
     if (max_at < root_min) {
         return out;
     }
@@ -920,6 +937,10 @@ std::vector<server_trie_kv_node_cut> server_trie_kv::compute_node_cuts(
         if (start > at || at < root_min || at > max_at) {
             continue;
         }
+        // a slot never stops inside a media chunk
+        if (ids[at] < LLAMA_TOKEN_NULL && ids[at - 1] < LLAMA_TOKEN_NULL) {
+            continue;
+        }
         // Always materialize a golden system boundary past `have` even if an older
         // checkpoint/branch lies within split_min; branches still require split_min spacing.
         const bool ok = cand.is_golden ? (at > have) : (at - have >= split_min);
@@ -938,14 +959,13 @@ std::vector<server_trie_kv_node_cut> server_trie_kv::compute_node_cuts(
 std::vector<int32_t> server_trie_kv::compute_extra_checkpoints(
         const std::vector<llama_token> & ids,
         int32_t                          start,
-        bool                             has_media,
         int32_t                          ckpt_step) const {
     std::vector<int32_t> out;
     if (ids.empty()) {
         return out;
     }
 
-    const int32_t max_pos = has_media ? (int32_t) ids.size() : ((int32_t) ids.size() - 2);
+    const int32_t max_pos = (int32_t) ids.size() - 2;
 
     // 1. Inside long leading system/tools blocks (before first_turn), add checkpoints at
     //    intermediate system turn boundaries and periodic ckpt_step intervals so partially
@@ -968,6 +988,9 @@ std::vector<int32_t> server_trie_kv::compute_extra_checkpoints(
                 if (p - start < split_min || p < root_min || (ft - p) < split_min) {
                     continue;
                 }
+                if (ids[p] < LLAMA_TOKEN_NULL) {
+                    continue; // inside a media chunk
+                }
                 bool too_close = false;
                 for (int32_t st : sys_turns) {
                     if (std::abs(p - st) < split_min) {
@@ -984,7 +1007,7 @@ std::vector<int32_t> server_trie_kv::compute_extra_checkpoints(
 
     // 2. Trailing control/effort system turn right before the final assistant turn:
     //    checkpoint right before it so the next turn reuses all preceding context.
-    if (!has_media && turn_token >= 0 && tail_role >= 0) {
+    if (turn_token >= 0 && tail_role >= 0) {
         std::vector<int32_t> turns;
         for (int32_t i = 1; i < (int32_t) ids.size(); ++i) {
             if (ids[i] == turn_token) {
@@ -1142,11 +1165,9 @@ server_trie_kv_plan server_trie_kv::plan(
         const std::vector<llama_token> &              ids,
         bool                                          keep,
         int32_t                                       requested_id_slot,
-        const std::vector<server_trie_kv_slot_state> & slot_states,
-        bool                                          has_media) {
+        const std::vector<server_trie_kv_slot_state> & slot_states) {
     server_trie_kv_plan out;
-    out.keep      = keep;
-    out.has_media = has_media;
+    out.keep = keep;
 
     if (slot_states.empty()) {
         return out;
@@ -1182,7 +1203,7 @@ server_trie_kv_plan server_trie_kv::plan(
     sync();
 
     // 2. Match the snapshots: the trees of the index are in memory
-    const int32_t match_lim = has_media ? ((int32_t) ids.size() + 1) : (int32_t) ids.size();
+    const int32_t match_lim = (int32_t) ids.size();
     auto [best_file, r_disk, common]   = trie.match(ids, match_lim);
     auto [best_node, r_node, n_common] = node_trie.match(ids, match_lim);
     (void) best_node;
@@ -1209,10 +1230,9 @@ server_trie_kv_plan server_trie_kv::plan(
         const auto & h = holders[id];
         return h.dirty && !h.owner.empty() && unkept.find(h.owner) == unkept.end();
     };
-    // lower is cheaper to overwrite: empty, then saved or scratch, then a live conversation (its file is written first),
-    // then a conversation with media (it has no file: overwriting it means reading all of it again)
+    // lower is cheaper to overwrite: empty, then saved or scratch, then a live conversation
     auto spare_rank = [&](const server_trie_kv_slot_state & st) {
-        return st.n_tokens == 0 ? 0 : (holders[st.id].media ? 3 : (is_dirty(st.id) ? 2 : 1));
+        return st.n_tokens == 0 ? 0 : (is_dirty(st.id) ? 2 : 1);
     };
 
     const server_trie_kv_slot_state * cont  = nullptr; // holds this conversation
@@ -1319,8 +1339,8 @@ server_trie_kv_plan server_trie_kv::plan(
     }
 
     // 4. Compute Golden Base + Branch node cuts and extra checkpoints
-    out.node_cuts         = compute_node_cuts(ids, start, r_node, cut, has_media);
-    out.extra_checkpoints = compute_extra_checkpoints(ids, start, has_media);
+    out.node_cuts         = compute_node_cuts(ids, start, r_node, cut);
+    out.extra_checkpoints = compute_extra_checkpoints(ids, start);
 
     // a leaf that another slot keeps live belongs to that slot
     auto is_held = [&](const std::string & name, int32_t id_skip) {
@@ -1333,14 +1353,12 @@ server_trie_kv_plan server_trie_kv::plan(
     };
 
     // 5. Assign leaf owner filename (reuse existing leaf if continuing past its end_pos
-    //    or strictly extending an incomplete prefill; media slots cannot own disk leaves)
+    //    or strictly extending an incomplete prefill)
     std::string owner;
     const auto it_best   = best_file.empty() ? files.end() : files.find(best_file);
     const bool best_leaf = it_best != files.end() && !it_best->second.is_node;
     const int32_t best_end = best_leaf ? it_best->second.end : 0;
-    if (has_media) {
-        owner.clear();
-    } else if (out.node_cuts.empty() && best_leaf && r_disk >= best_end &&
+    if (out.node_cuts.empty() && best_leaf && r_disk >= best_end &&
                (do_restore || out.r_live >= best_end || !is_held(best_file, chosen->id))) {
         // the prompt has all of this leaf: it is the same conversation, also when it is read again from a shallower state
         owner = best_file;
@@ -1365,8 +1383,7 @@ server_trie_kv_plan server_trie_kv::plan(
     }
 
     if (!ids.empty()) {
-        const int32_t rec_end = has_media ? (int32_t) ids.size() : boundary(ids, 0);
-        recent.emplace_back(ids, rec_end);
+        recent.emplace_back(ids, boundary(ids, 0));
         while (recent.size() > 16) {
             recent.pop_front();
         }
@@ -1410,9 +1427,6 @@ int32_t server_trie_kv::idle_save_slot(const std::vector<server_trie_kv_slot_sta
         if (st.is_processing) {
             return -1;
         }
-        if (holds_media(st.id)) {
-            continue; // plan() takes this slot last, so it is not the one the next conversation gets
-        }
         if (st.n_tokens == 0 || pending_evict_file(st.id).empty()) {
             return -1;
         }
@@ -1430,7 +1444,6 @@ void server_trie_kv::on_restored(int32_t id_slot, const std::string & filename) 
     if (id_slot >= 0 && id_slot < (int32_t) holders.size() && it != files.end()) {
         holders[id_slot].owner   = it->second.is_node ? "" : filename;
         holders[id_slot].dirty   = false;
-        holders[id_slot].media   = false;
         holders[id_slot].tokens  = it->second.ids;
         holders[id_slot].end_pos = file_end(it->second.ids, it->second.points, it->second.is_node);
     }
@@ -1456,23 +1469,14 @@ void server_trie_kv::on_task_finished(
         double                                       engine_read_ms,
         double                                       restore_ms,
         double                                       evict_save_ms,
-        bool                                         has_media,
-        const json &                                 extra,
-        int32_t                                      media_end) {
+        const json &                                 extra) {
     if (id_slot >= 0 && id_slot < (int32_t) holders.size()) {
         auto & h = holders[id_slot];
-        if (has_media || owner_file.empty()) {
+        if (owner_file.empty()) {
             h = holder_state{};
-            if (has_media && media_end > 0) {
-                // no file can hold it, but the slot does: its next turn continues in place (plan() step 3),
-                // and other conversations take this slot last
-                h.media   = true;
-                h.end_pos = media_end;
-            }
         } else {
             h.owner   = owner_file;
             h.dirty   = true;
-            h.media   = false;
             h.tokens  = slot_tokens;
             h.end_pos = boundary(slot_tokens, 0);
             // Ensure at most one live slot claims the same leaf owner
@@ -1486,12 +1490,12 @@ void server_trie_kv::on_task_finished(
     }
 
     sync();
-    if (!has_media && !owner_file.empty()) {
+    if (!owner_file.empty()) {
         touch(owner_file);
     }
 
     std::unordered_set<std::string> keep_set;
-    if (!has_media && !owner_file.empty()) {
+    if (!owner_file.empty()) {
         keep_set.insert(owner_file);
     }
     for (const auto & h : holders) {
@@ -1531,9 +1535,6 @@ void server_trie_kv::on_task_finished(
         { "engine_read",    engine_read },
         { "engine_read_ms", engine_read_ms },
     };
-    if (has_media || plan.has_media) {
-        rec["media"] = true;
-    }
     if (!plan.restore_file.empty()) {
         rec["action"]      = "restore";
         rec["disk_file"]   = plan.restore_file.size() > prefix.size() ? plan.restore_file.substr(prefix.size()) : plan.restore_file;
@@ -1567,10 +1568,6 @@ void server_trie_kv::on_task_finished(
         }
     }
     log_decision(rec);
-}
-
-bool server_trie_kv::holds_media(int32_t id_slot) const {
-    return id_slot >= 0 && id_slot < (int32_t) holders.size() && holders[id_slot].media;
 }
 
 void server_trie_kv::on_slot_reset_external(int32_t id_slot) {
@@ -1619,6 +1616,12 @@ json server_trie_kv::to_json(const llama_vocab * vocab) const {
         std::string s;
         const size_t lim = std::min<size_t>(edge.size(), 16);
         for (size_t i = 0; i < lim && s.size() < 60; ++i) {
+            if (edge[i] < 0) {
+                if (i == 0 || edge[i - 1] >= 0) {
+                    s += "[media]";
+                }
+                continue;
+            }
             char buf[64];
             const int n = llama_token_to_piece(vocab, edge[i], buf, sizeof(buf), 0, true);
             if (n > 0) {
@@ -1702,7 +1705,6 @@ json server_trie_kv::to_json(const llama_vocab * vocab) const {
             { "dirty",   holders[i].dirty },
             { "tokens",  holders[i].tokens.size() },
             { "end_pos", holders[i].end_pos },
-            { "media",   holders[i].media },
         });
     }
 

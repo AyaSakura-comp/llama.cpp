@@ -252,6 +252,11 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // the tokens, with a negative stand-in value at each position of a media chunk
+    // the value comes from the id of the chunk, its number of tokens and the seed: equal media give equal values
+    // for the lookup of a prompt, not for decoding
+    llama_tokens get_key_tokens(uint64_t seed) const;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

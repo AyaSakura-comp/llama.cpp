@@ -24,6 +24,8 @@
 // Passive prefix-tree (Radix Trie) KV + Gated DeltaNet / recurrent state cache.
 //
 // - Index holds ONLY token IDs + resume points read from snapshot headers/footers (never touches K/V payload).
+//   A media chunk is in the index as the stand-in values of server_tokens::get_key_tokens(), so a conversation
+//   with images or audio has files like any other.
 // - The index and its trees stay in memory between requests. The folder is read again only when its time stamp
 //   moved (a file came, went or got a new name), and about once a minute after a request.
 // - Nodes exist only at exact saved checkpoints / end-of-file states (required for hybrid GDN recurrent layers).
@@ -65,7 +67,6 @@ struct server_trie_kv_plan {
     std::string restore_file;        // non-empty: restore this file into chosen slot
     std::string owner_file;          // leaf filename assigned to this conversation
     bool        keep          = true;
-    bool        has_media     = false;
     int32_t     r_live        = 0;
     int32_t     r_disk        = 0;
     int32_t     common        = 0;
@@ -124,9 +125,6 @@ public:
         bool                     dirty   = false;
         int32_t                  end_pos = 0;
         std::vector<llama_token> tokens;
-        // a conversation with media: it has no file (owner is empty), so the slot is the only copy of it;
-        // end_pos is its last turn in the positions of the slot, tokens stays empty
-        bool                     media   = false;
     };
 
     server_trie_kv(
@@ -138,10 +136,15 @@ public:
         int32_t             root_min,
         llama_token         turn_token,
         llama_token         tail_role,
-        int32_t             n_slots);
+        int32_t             n_slots,
+        uint64_t            media_seed = 0);
     ~server_trie_kv();
 
     static std::string compute_namespace(const common_params & params);
+
+    // Seed of server_tokens::get_key_tokens(): another mmproj file gives other values, so its media do not match
+    static uint64_t compute_media_seed(const common_params & params);
+    uint64_t get_media_seed() const { return media_seed; }
 
     const std::string & get_folder() const { return folder; }
     const std::string & get_namespace() const { return ns; }
@@ -160,13 +163,12 @@ public:
     void mark_bad(const std::string & filename);
 
     // Plan slot assignment, save-before-evict, restore, and in-flight golden/branch node cuts.
-    // For multimodal tasks (has_media = true), `ids` is the pure-text prefix before the first media chunk.
+    // `ids` are the key tokens of the prompt (server_tokens::get_key_tokens())
     server_trie_kv_plan plan(
         const std::vector<llama_token> &              ids,
         bool                                          keep,
         int32_t                                       requested_id_slot,
-        const std::vector<server_trie_kv_slot_state> & slot_states,
-        bool                                          has_media = false);
+        const std::vector<server_trie_kv_slot_state> & slot_states);
 
     // Notify after evict-save completed
     void on_evict_saved(int32_t id_slot, const std::string & filename, int32_t n_tokens, double ms, bool is_idle = false);
@@ -199,12 +201,7 @@ public:
         double                                       engine_read_ms,
         double                                       restore_ms,
         double                                       evict_save_ms,
-        bool                                         has_media = false,
-        const json &                                 extra     = json::object(),
-        int32_t                                      media_end = 0);
-
-    // true if the slot holds a conversation with media, which no file can bring back
-    bool holds_media(int32_t id_slot) const;
+        const json &                                 extra = json::object());
 
     // Notify if a slot's KV was externally cleared or overwritten (e.g. /slots/:id?action=erase or restore)
     void on_slot_reset_external(int32_t id_slot);
@@ -238,12 +235,10 @@ public:
         const std::vector<llama_token> & ids,
         int32_t                          start,
         int32_t                          r_node,
-        int32_t                          branch,
-        bool                             has_media = false) const;
+        int32_t                          branch) const;
     std::vector<int32_t> compute_extra_checkpoints(
         const std::vector<llama_token> & ids,
         int32_t                          start,
-        bool                             has_media = false,
         int32_t                          ckpt_step = 8192) const;
 
     // Append TRKV resume-points footer to a saved .bin slot file
@@ -253,7 +248,8 @@ public:
     static bool read_file_points(
         const std::string &        filepath,
         std::vector<llama_token> & ids_out,
-        std::vector<int32_t> &     points_out);
+        std::vector<int32_t> &     points_out,
+        uint64_t                   media_seed = 0);
 
 private:
     std::string folder;
@@ -268,6 +264,7 @@ private:
     int32_t     root_min  = 2048;
     llama_token turn_token = -1;
     llama_token tail_role  = -1;
+    uint64_t    media_seed = 0;
 
     // The index of the folder
     std::map<std::string, file_entry>    files;

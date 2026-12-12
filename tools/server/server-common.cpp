@@ -797,6 +797,32 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+llama_tokens server_tokens::get_key_tokens(uint64_t seed) const {
+    llama_tokens res = tokens;
+    for (const auto & item : map_idx_to_media) {
+        const size_t n_tok = mtmd_input_chunk_get_n_tokens(item.second.get());
+        const char * id    = mtmd_input_chunk_get_id(item.second.get());
+
+        // FNV-1a over the id
+        uint64_t h = 0xcbf29ce484222325ULL ^ seed;
+        for (const char * c = id ? id : ""; *c; ++c) {
+            h = (h ^ (uint8_t) *c) * 0x100000001b3ULL;
+        }
+        h = (h ^ n_tok) * 0x100000001b3ULL;
+
+        for (size_t j = 0; j < n_tok && item.first + j < res.size(); ++j) {
+            // splitmix64: each position of the chunk gets its own 30 bits
+            uint64_t z = h + (j + 1) * 0x9e3779b97f4a7c15ULL;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            // below LLAMA_TOKEN_NULL, so it is not a token of any vocab
+            res[item.first + j] = -2 - (llama_token) (z & 0x3fffffff);
+        }
+    }
+    return res;
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;
