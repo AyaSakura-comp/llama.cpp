@@ -1209,9 +1209,10 @@ server_trie_kv_plan server_trie_kv::plan(
         const auto & h = holders[id];
         return h.dirty && !h.owner.empty() && unkept.find(h.owner) == unkept.end();
     };
-    // lower is cheaper to overwrite: empty, then saved or scratch, then a live conversation
+    // lower is cheaper to overwrite: empty, then saved or scratch, then a live conversation (its file is written first),
+    // then a conversation with media (it has no file: overwriting it means reading all of it again)
     auto spare_rank = [&](const server_trie_kv_slot_state & st) {
-        return st.n_tokens == 0 ? 0 : (is_dirty(st.id) ? 2 : 1);
+        return st.n_tokens == 0 ? 0 : (holders[st.id].media ? 3 : (is_dirty(st.id) ? 2 : 1));
     };
 
     const server_trie_kv_slot_state * cont  = nullptr; // holds this conversation
@@ -1409,6 +1410,9 @@ int32_t server_trie_kv::idle_save_slot(const std::vector<server_trie_kv_slot_sta
         if (st.is_processing) {
             return -1;
         }
+        if (holds_media(st.id)) {
+            continue; // plan() takes this slot last, so it is not the one the next conversation gets
+        }
         if (st.n_tokens == 0 || pending_evict_file(st.id).empty()) {
             return -1;
         }
@@ -1426,6 +1430,7 @@ void server_trie_kv::on_restored(int32_t id_slot, const std::string & filename) 
     if (id_slot >= 0 && id_slot < (int32_t) holders.size() && it != files.end()) {
         holders[id_slot].owner   = it->second.is_node ? "" : filename;
         holders[id_slot].dirty   = false;
+        holders[id_slot].media   = false;
         holders[id_slot].tokens  = it->second.ids;
         holders[id_slot].end_pos = file_end(it->second.ids, it->second.points, it->second.is_node);
     }
@@ -1452,14 +1457,22 @@ void server_trie_kv::on_task_finished(
         double                                       restore_ms,
         double                                       evict_save_ms,
         bool                                         has_media,
-        const json &                                 extra) {
+        const json &                                 extra,
+        int32_t                                      media_end) {
     if (id_slot >= 0 && id_slot < (int32_t) holders.size()) {
         auto & h = holders[id_slot];
         if (has_media || owner_file.empty()) {
             h = holder_state{};
+            if (has_media && media_end > 0) {
+                // no file can hold it, but the slot does: its next turn continues in place (plan() step 3),
+                // and other conversations take this slot last
+                h.media   = true;
+                h.end_pos = media_end;
+            }
         } else {
             h.owner   = owner_file;
             h.dirty   = true;
+            h.media   = false;
             h.tokens  = slot_tokens;
             h.end_pos = boundary(slot_tokens, 0);
             // Ensure at most one live slot claims the same leaf owner
@@ -1554,6 +1567,10 @@ void server_trie_kv::on_task_finished(
         }
     }
     log_decision(rec);
+}
+
+bool server_trie_kv::holds_media(int32_t id_slot) const {
+    return id_slot >= 0 && id_slot < (int32_t) holders.size() && holders[id_slot].media;
 }
 
 void server_trie_kv::on_slot_reset_external(int32_t id_slot) {
@@ -1685,6 +1702,7 @@ json server_trie_kv::to_json(const llama_vocab * vocab) const {
             { "dirty",   holders[i].dirty },
             { "tokens",  holders[i].tokens.size() },
             { "end_pos", holders[i].end_pos },
+            { "media",   holders[i].media },
         });
     }
 

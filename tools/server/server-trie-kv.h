@@ -124,6 +124,9 @@ public:
         bool                     dirty   = false;
         int32_t                  end_pos = 0;
         std::vector<llama_token> tokens;
+        // a conversation with media: it has no file (owner is empty), so the slot is the only copy of it;
+        // end_pos is its last turn in the positions of the slot, tokens stays empty
+        bool                     media   = false;
     };
 
     server_trie_kv(
@@ -197,7 +200,11 @@ public:
         double                                       restore_ms,
         double                                       evict_save_ms,
         bool                                         has_media = false,
-        const json &                                 extra     = json::object());
+        const json &                                 extra     = json::object(),
+        int32_t                                      media_end = 0);
+
+    // true if the slot holds a conversation with media, which no file can bring back
+    bool holds_media(int32_t id_slot) const;
 
     // Notify if a slot's KV was externally cleared or overwritten (e.g. /slots/:id?action=erase or restore)
     void on_slot_reset_external(int32_t id_slot);

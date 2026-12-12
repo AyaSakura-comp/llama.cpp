@@ -1676,6 +1676,17 @@ private:
                     if (slot.trie_plan.applied) {
                         const bool is_media = slot.trie_plan.has_media || slot.prompt.tokens.has_media();
                         static const std::vector<llama_token> empty_tokens;
+                        // a conversation with media has no file; the planner still has to know that this slot
+                        // holds it and up to where, so its next turn stays here and others take the slot last
+                        int32_t media_end = 0;
+                        if (is_media) {
+                            std::vector<llama_token> ids;
+                            ids.reserve(slot.prompt.tokens.size());
+                            for (size_t i = 0; i < slot.prompt.tokens.size(); ++i) {
+                                ids.push_back(slot.prompt.tokens[i]); // LLAMA_TOKEN_NULL at the positions of media
+                            }
+                            media_end = trie_kv->boundary(ids, 0);
+                        }
                         trie_kv->on_task_finished(
                             slot.id,
                             is_media ? std::string{} : slot.trie_plan.owner_file,
@@ -1694,7 +1705,8 @@ private:
                                 { "n_ckpt",    slot.trie_n_ckpt },
                                 { "ckpt_ms",   slot.trie_ckpt_ms },
                                 { "gen",       slot.stats.n_gen },
-                            });
+                            },
+                            media_end);
                     } else if (!slot.task->is_stateless()) {
                         trie_kv->on_slot_reset_external(slot.id);
                     }
@@ -2106,14 +2118,23 @@ private:
             return res;
         }
 
-        // clear slots one by one, the least recently used first
+        // clear slots one by one, the least recently used first; a conversation with media has no file
+        // to come back from, so its slot goes only when no other slot is left
         server_slot * victim = nullptr;
-        for (auto & slot : slots) {
-            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
-                continue;
+        for (const bool with_media : { false, true }) {
+            for (auto & slot : slots) {
+                if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                    continue;
+                }
+                if (!with_media && trie_kv && trie_kv->holds_media(slot.id)) {
+                    continue;
+                }
+                if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
+                    victim = &slot;
+                }
             }
-            if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
-                victim = &slot;
+            if (victim != nullptr) {
+                break;
             }
         }
 
