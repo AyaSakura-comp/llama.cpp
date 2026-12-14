@@ -5657,7 +5657,13 @@ private:
 
                     // the prompt ends with the generation prompt and the next request has all of it
                     // so the checkpoint after the last prompt token is where the next request resumes from, and it needs no batch of its own
-                    slot.ckpt_prompt_end = do_checkpoint && ckpt_at_prompt_end && trie_kv && slot.trie_plan.applied &&
+                    //
+                    // not for a request that only reads a text (n_predict 0, a prefill of a tool result that is still arriving):
+                    // the next one has this text plus more, and the last token of a text cut anywhere changes when more follows it
+                    // ("\n" becomes "\n\n", half a word becomes the word), so it can only resume a few tokens before the end.
+                    // with the checkpoint after the prompt each such request read everything since the turn began again
+                    const bool reads_only = slot.task->params.n_predict == 0;
+                    slot.ckpt_prompt_end = do_checkpoint && ckpt_at_prompt_end && trie_kv && slot.trie_plan.applied && !reads_only &&
                         !input_tokens.has_media() && !has_tail_ckpt && !slot.task->is_parent() && !slot.task->is_child();
 
                     // add prompt tokens for processing in the current batch
