@@ -980,7 +980,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     return 0;
 }
 
-// returns 0 on success
+// returns 0 on success, -2 when the memory has no room for the chunk
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
@@ -1013,7 +1013,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                         batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
                     }
 
-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
+                    return common_speculative_process(data->spec, batch) ? 0 : -1;
                 };
 
                 llama_pos new_n_past; // unused for now
@@ -1031,7 +1031,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                 );
                 if (res != 0) {
                     SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-                    return -1;
+                    return res == 1 ? -2 : -1;
                 }
                 n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
                 return 0; // success
@@ -5602,12 +5602,23 @@ private:
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
 
+                        // the chunk is decoded outside of the batch loop, which frees idle slots when the memory is full
+                        const int32_t n_chunk = (int32_t) mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(cur_token_idx).get());
+                        while (unified_pool_may_be_full(n_chunk) && try_clear_idle_slots()) {
+                        }
+
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        while (true) {
+                            queue_tasks.yield_to_queue([&]() {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            });
+                            // a chunk of one batch that found no room left nothing in the memory, so it can be decoded again
+                            if (res != -2 || n_chunk > llama_n_batch(slot.ctx_tgt) || !try_clear_idle_slots()) {
+                                break;
+                            }
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
